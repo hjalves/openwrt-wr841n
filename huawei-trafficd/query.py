@@ -7,7 +7,7 @@ Examples:
   ./query.py --from 2026-11-15T08:00 --to 2026-11-15T12:00 --format csv
   ./query.py --from 1d --usage       # bytes transferred over the last day
   ./query.py --from 30d --tier coarse --format csv   # hourly samples, 30 days
-  ./query.py --from 7d --events      # connection log: new sessions, gaps, changes
+  ./query.py --from 7d --events      # connection log: new sessions, gaps, changes, public IP
 
 History has two tiers: "fine" (every sample, last few days) and "coarse"
 (hourly, up to a year). The default "auto" returns coarse samples older than
@@ -179,6 +179,17 @@ def main():
         spacing = (lambda t: coarse_iv) if a.tier == "coarse" else \
             (lambda t: coarse_iv if t < fine_oldest else st["fine"]["interval"])
         ev = events(samples, spacing, cells=not a.no_cells)
+        t0 = parse_time(a.start or "7d")
+        t1 = parse_time(a.end) if a.end else 2**62
+        try:
+            changes = rpc(url, "ip_history")["changes"]
+        except Exception:   # older daemon
+            changes = []
+        for prev, c in zip([None] + changes, changes):
+            if t0 <= c["time"] <= t1:
+                ev.append((c["time"], "Public IP", f"{prev['address']} -> {c['address']}" if prev
+                           else f"{c['address']} (first check)"))
+        ev.sort()
         for t, what, detail in ev:
             print(f"{iso(t)}  {what:16}  {detail}")
         if not ev:

@@ -7,12 +7,13 @@ Huawei 192.168.0.1 ──HTTP (anonymous)──▶ huawei-trafficd ──ubus─
                                           (RAM ring buffers)     └──▶ ubus call (on router)
 ```
 
-- **Size:** a 40 KiB stripped binary. It links only to libraries already on the router (`libubus`, `libubox`, uClibc and `libgcc_s`), and needs no extra packages.
+- **Size:** a 44 KiB stripped binary (45,316 bytes). It links only to libraries already on the router (`libubus`, `libubox`, uClibc and `libgcc_s`), and needs no extra packages.
 - **Memory:** about 810 KiB RSS measured on the router with a small history (much of it shared library pages). Each sample takes 80 bytes, so the full default history adds about 1 MiB: 338 KiB for the 3-day tier plus 684 KiB for the 1-year tier. That RAM is only used as the history fills.
 - **No credentials:** the Huawei API returns these counters to an anonymous session. The daemon fetches a session cookie from `/api/webserver/SesTokInfo`, then reads `/api/monitoring/traffic-statistics`, `/api/device/signal` and `/api/monitoring/status` (the last two can be turned off with `signal 0`). It reuses the cookie and gets a new one only when the Huawei rejects it. If only the signal or status request fails, the traffic sample is still kept.
 - **Latency:** one ICMP echo every 10 s, alternating between `1.1.1.1` and `8.8.8.8` (configurable), on a raw socket in the same event loop. A probe with no reply within 3 s counts as lost. That's about 25–30 MB of LTE data a month; it can be turned off with `latency 0`.
 - **Powerline (local link) latency:** alongside each internet probe, one ICMP echo to the Huawei's own LAN address (`host`). On this network the router reaches the Huawei over a **powerline**, so these pings measure that link alone, and losses there can be told apart from problems on the LTE side. They stay on the LAN (no LTE data). Turn off with `gateway_ping 0` (`-g`). It needs `host` to be a numeric IPv4 address.
 - **Powerline PHY rate:** once per sample, one HomePlug AV `CM_NW_STATS` request to the powerline network's **coordinator** (here the adapter at the Huawei), on a raw Ethernet socket (ethertype `0x88E1`) on `br-lan`. The coordinator reports the average PHY rate it currently sends to, and receives from, each other adapter; the daemon keeps the entry for **our own adapter** (the one at this router). Read-only, LAN only, one 60-byte frame a minute. Off unless `plc_coordinator` and `plc_station` are set. Details below.
+- **Public IP address:** the address the internet sees (with LTE this isn't the Huawei's own WAN address). Every 5 minutes, and 20 s after each new LTE session, one DNS query: `myip.opendns.com` (A record) to OpenDNS at `208.67.222.222`, or, if that doesn't answer within 3 s, `whoami.cloudflare` (TXT, class CH) to `1.1.1.1`. About 1.5 MB of LTE data a month. Changes go to a small log on flash, `public-ip.log` in `flash_dir` (one line `<unix time> <address>` per change, newest 400–512 kept), and to the system log (`public IP changed: A -> B`). The time is when the new address was first seen: within about a minute for changes that come with a new LTE session, otherwise within 5 minutes. Off with `public_ip_every 0`.
 - **Non-blocking:** HTTP collection runs in the same `uloop` as ubus, with a 5 s timeout, so queries are answered even when the Huawei is unreachable.
 
 ## Why ubus (through uhttpd) instead of a separate HTTP server
@@ -70,9 +71,10 @@ The Huawei's own clock is not set (it reports 1970), so all timestamps come from
 |---|---|---|
 | `latest` | none | `{"sample": {...}}`; ubus status 9 (no data) until the first sample |
 | `query` | `from`, `to`, `limit` (optional integers), `tier` (optional string) | `{"samples": [...], "count": n, "truncated": bool}` |
-| `status` | none | per tier: interval, capacity, sample count, oldest/newest time, state file; plus last error, consecutive failures, whether `signal` collection is on, the last `signal_error`, `latency` (enabled, interval, targets), and `powerline` (enabled, interface, coordinator, station, time and values of the last reading, error) if configured |
+| `status` | none | per tier: interval, capacity, sample count, oldest/newest time, state file; plus last error, consecutive failures, whether `signal` collection is on, the last `signal_error`, `latency` (enabled, interval, targets), `powerline` (enabled, interface, coordinator, station, time and values of the last reading, error) if configured, and `public_ip` (enabled, `every`, current `address` and `since`, `last_check`, `last_ok`, number of `changes` logged, `log` file, `error`) |
+| `ip_history` | none | `{"changes": [{"time": t, "address": "a.b.c.d"}, ...]}`, oldest first: each public address with the time it was first seen |
 
-`from` and `to` are Unix timestamps (inclusive). A **negative** value is relative to now, so `{"from": -3600}` means the last hour. Samples are returned oldest first. `limit` defaults to 1000 and is capped at 4000 to keep replies under ubus's 1 MiB message limit. If `truncated` is true, ask again with `from` set to the last returned `time + 1`.
+`from` and `to` are Unix timestamps (inclusive). A **negative** value is relative to now, so `{"from": -3600}` means the last hour. Samples are returned oldest first. `limit` defaults to 1000 and is capped at 4000 to keep replies under ubus's 1 MiB message limit. A page also ends at about 42 KB of JSON (around 100 samples), whatever the limit: uhttpd 15.05 holds at most 64 KiB of a `/ubus` reply in its write buffers and silently drops the rest, so a longer reply never completes over HTTP. Until 2026-12-01 this made the dashboard and `query.py` hang on any range with more than about 150 samples. If `truncated` is true, ask again with `from` set to the last returned `time + 1`.
 
 `tier` selects the history:
 
@@ -126,7 +128,7 @@ The table and CSV include the signal and connection fields. `--events` prints th
 
 `www/traffic.html` is a dashboard served by the router itself at **http://192.168.0.254/traffic.html**. It is a single self-contained file (45 KiB, about 18 KiB on flash after JFFS2 compression) with no external scripts or fonts, so it works without internet access. It reads the same anonymous `/ubus` methods.
 
-- **Status line:** whether collection is working, the last sample time, and the last error if collection is failing.
+- **Status line:** whether collection is working, the last sample time, the current public IP and since when, and the last error if collection is failing.
 - **Current session:** uptime, session download/upload with the Huawei's totals, **speed now** (average download and upload over the last minute, from the two newest per-minute samples, counted per LTE session; "–" if they're more than 3 minutes apart), **internet now** (latest latency, and OK / Lossy / Down with a coloured dot), and **signal now**: a quality label (good / fair / poor, from SINR) with a colored dot, the SINR and RSRP values, and the cell.
 - **Time range:** presets for 1h, 6h, 24h, 3d, 7d, 30d and 1y, or a custom from/to. The download and upload totals for the range are counted per LTE session, as described for `--usage` above.
 - **Charts:** download and upload per period, as two charts with their own scales. The period grows with the range: from 1 minute (for 1h) to 1 week (for 1y). It also grows on narrow screens so each bar stays wide enough to read. Days and weeks follow your local calendar, including daylight-saving changes.
@@ -142,12 +144,13 @@ The table and CSV include the signal and connection fields. `--events` prints th
   - **Status changes:** connected or not connected.
   - **Network type changes:** for example LTE to 3G.
   - **Cell changes:** shown as eNodeB/sector. These can be frequent, so they are listed only when there are 20 or fewer in the range, or when "Show cell changes" is ticked. The summary line always counts them.
+  - **Public IP changed:** old → new address, from the daemon's change log (`ip_history`). The first address ever logged shows as "Public IP recorded".
 - **Details:** hovering a chart shows the period, bytes, average rate and average signal for that period. You can also focus a chart and use ← →, Home, End and Esc. "Show table" lists every period, including average SINR and RSRP, and "Download CSV" exports the raw samples in the range with every field.
 - **Gaps:** where the daemon wasn't collecting, the bytes across the gap are known in total but not their timing. Those bars are faded, and their tooltip says how long the gap was.
 - **Empty periods:** periods before the history starts, or with no samples yet, show no bar, as opposed to a zero bar.
 - **Refresh and theme:** preset ranges refresh every minute. Light and dark mode follow the device setting.
 
-Long ranges read the hourly tier when it reaches back far enough, in pages of 1000 samples to keep each router reply small (a full year is about 9 requests).
+Long ranges read the hourly tier when it reaches back far enough, in pages the daemon keeps under 64 KiB (about 100 samples, see `query` above). `--events` also lists public IP changes.
 
 ## Configuration
 
@@ -172,6 +175,8 @@ Long ranges read the hourly tier when it reaches back far enough, in pages of 10
 | `save_every` | `0` | Also write the history files every N seconds (minimum 60) |
 | `flash_dir` | `/srv/huawei-trafficd` | Keep the hourly history on flash as well, so it survives reboots and power cuts (see below). Empty turns it off. |
 | `flash_every` | `86400` | Seconds between appends to the flash history (300 to 30 days) |
+| `public_ip_every` | `300` | Seconds between public IP checks (`-w`; 0 = off, otherwise at least 60). Also checked 20 s after each new LTE session |
+| `public_ip_log` | `<flash_dir>/public-ip.log` | Log of public IP changes (`-W`), loaded at start; `/tmp/huawei-trafficd-ip.log` (RAM) without `flash_dir` |
 
 Apply changes with `/etc/init.d/huawei-trafficd restart`.
 
@@ -263,6 +268,13 @@ rm /usr/sbin/huawei-trafficd /etc/init.d/huawei-trafficd /etc/config/huawei-traf
 rm -r /srv/huawei-trafficd   # hourly history on flash
 /etc/init.d/rpcd restart
 ```
+
+## Verification: public IP (2026-12-01)
+
+- **First check** on the router, 10 s after start: `87.196.72.207`, the same as OpenDNS, Cloudflare and ipify gave from the workstation. Logged, and reported by `status` and `ip_history`, also anonymously over HTTP.
+- **Fallback:** with OpenDNS blocked on the router (`route add -host 208.67.222.222 reject`, removed afterwards), Cloudflare answered 3 s after the check.
+- **Change:** with a made-up previous address in the log, the next start logged `public IP changed: 203.0.113.5 -> 87.196.72.207` and appended the new line; restarts with an unchanged address added nothing. The real log was restored afterwards.
+- **Dashboard and `query.py`:** found while testing: every `query` reply over about 64 KiB stalled in uhttpd, so the dashboard never finished loading its ranges and `query.py --events` timed out. With the reply size cap, the dashboard loaded the default range in 1.1 s, and 30 days or a year in about 3.3 s, with the IP entry in the connection log; `query.py --from 7d --events` took 3.2 s.
 
 ## Verification performed (2026-11-15)
 

@@ -13,6 +13,11 @@
  * AV CM_NW_STATS request to the powerline network's coordinator, on a raw
  * Ethernet socket.
  *
+ * Also (unless -w 0) the public IP address, as the internet sees it: every
+ * few minutes, and soon after each new LTE session, one DNS query
+ * (myip.opendns.com from OpenDNS, or whoami.cloudflare from Cloudflare if
+ * that doesn't answer). Changes are kept in a small log (-W).
+ *
  * Only the router's existing shared libraries are used: libubus, libubox and
  * uClibc.
  */
@@ -53,6 +58,11 @@
 #define MIN_VALID_TIME    1577836800u /* 2020-01-01: clock not set before this */
 #define QUERY_DEFAULT_MAX 1000
 #define QUERY_HARD_MAX    4000        /* keeps replies well under ubus' 1 MiB */
+/* uhttpd 15.05 buffers at most 64 KiB of a /ubus reply (libubox's default
+ * ustream write buffers, 256 x 256 bytes) and silently drops the rest, so a
+ * longer reply never completes over HTTP. Stop a page at 56 KB of blob,
+ * which is about 42 KB of JSON; clients continue with from = last time + 1. */
+#define QUERY_MAX_BYTES   56000
 #define STATE_MAGIC       0x48545246u /* "HTRF" */
 #define STATE_VERSION     6u          /* v6: 80-byte samples with powerline rate; v1-v5 still load */
 #define SIG_NONE          (-128)      /* unknown rsrq/sinr/rssi */
@@ -148,6 +158,8 @@ static const char *cfg_flash_dir;  /* hourly history log on flash; NULL = off */
 static unsigned cfg_flash_every = 86400;
 static const char *cfg_plc_iface = "br-lan";  /* powerline rate: interface to ask on */
 static const char *cfg_plc_cco, *cfg_plc_sta;  /* coordinator and our station's MACs */
+static unsigned cfg_ip_every = 300;  /* public IP check, seconds; 0 = off */
+static const char *cfg_ip_log;       /* public IP change log; NULL = RAM only */
 
 /*
  * Two history tiers, each a ring buffer (oldest samples dropped first):
@@ -1101,8 +1113,13 @@ static int8_t clamp8(long v)
 	return v < -127 ? -127 : v > 127 ? 127 : (int8_t)v;  /* -128 means unknown */
 }
 
+static void pip_soon(void);
+
 static void finish_sample(void)
 {
+	/* A new LTE session usually comes with a new public address: look soon. */
+	if (fine.count && http.pending.uptime < ring_at(&fine, fine.count - 1)->uptime)
+		pip_soon();
 	http_close();
 	http.busy = false;
 	http.have_pending = false;
@@ -1725,6 +1742,251 @@ fail:
 
 static struct uloop_timeout sample_timer;
 
+/* ------------------------------------------------------------------ */
+/* Public IP address: one DNS query every cfg_ip_every seconds        */
+/* ------------------------------------------------------------------ */
+
+#define PIP_TIMEOUT_MS  3000
+#define PIP_SOON_MS     20000   /* after a new LTE session: let it settle */
+#define PIP_LOG_MAX     512     /* entries kept; the log is trimmed to PIP_LOG_KEEP */
+#define PIP_LOG_KEEP    400
+
+struct pip_entry { uint32_t time; uint32_t addr; };  /* addr in network order */
+
+static struct uloop_fd pip_fd = { .fd = -1 };
+static struct uloop_timeout pip_timer, pip_timeout;
+static struct pip_entry pip_log[PIP_LOG_MAX];
+static unsigned pip_n;
+static uint32_t pip_addr, pip_since, pip_last_check, pip_last_ok;
+static uint16_t pip_id;
+static int pip_server = -1;  /* index into pip_servers while waiting for an answer */
+static char pip_error[64];
+
+/* Each asks a resolver for our own address: an A record, or a TXT record holding it. */
+static const struct {
+	const char *name, *ip;
+	uint8_t qname[24];
+	uint16_t qtype, qclass;
+} pip_servers[] = {
+	{ "OpenDNS",    "208.67.222.222", "\4myip\7opendns\3com",   1,  1 },  /* A, IN */
+	{ "Cloudflare", "1.1.1.1",        "\6whoami\12cloudflare",  16, 3 },  /* TXT, CH */
+};
+
+static void pip_log_load(void)
+{
+	FILE *f;
+	char line[64], ip[32];
+	unsigned long t;
+	struct in_addr a;
+
+	if (!cfg_ip_log || !(f = fopen(cfg_ip_log, "r")))
+		return;
+	while (fgets(line, sizeof(line), f))
+		if (sscanf(line, "%lu %31s", &t, ip) == 2 && inet_pton(AF_INET, ip, &a) == 1) {
+			if (pip_n == PIP_LOG_MAX) {
+				memmove(pip_log, pip_log + 1, sizeof(pip_log) - sizeof(pip_log[0]));
+				pip_n--;
+			}
+			pip_log[pip_n].time = (uint32_t)t;
+			pip_log[pip_n++].addr = a.s_addr;
+		}
+	fclose(f);
+	if (pip_n) {  /* until the first check, the last logged address is the best guess */
+		pip_addr = pip_log[pip_n - 1].addr;
+		pip_since = pip_log[pip_n - 1].time;
+	}
+}
+
+/* Append one line; when the log is full, rewrite it with the newest entries. */
+static void pip_log_add(uint32_t t, uint32_t addr)
+{
+	char ip[INET_ADDRSTRLEN], tmp[PATH_MAX];
+	FILE *f;
+	unsigned i;
+
+	if (pip_n == PIP_LOG_MAX) {
+		memmove(pip_log, pip_log + (PIP_LOG_MAX - PIP_LOG_KEEP), PIP_LOG_KEEP * sizeof(pip_log[0]));
+		pip_n = PIP_LOG_KEEP;
+		if (cfg_ip_log && snprintf(tmp, sizeof(tmp), "%s.tmp", cfg_ip_log) < (int)sizeof(tmp) &&
+		    (f = fopen(tmp, "w"))) {
+			for (i = 0; i < pip_n; i++)
+				fprintf(f, "%u %s\n", pip_log[i].time,
+				        inet_ntop(AF_INET, &pip_log[i].addr, ip, sizeof(ip)));
+			if (fclose(f) == 0)
+				rename(tmp, cfg_ip_log);
+		}
+	}
+	pip_log[pip_n].time = t;
+	pip_log[pip_n++].addr = addr;
+	if (cfg_ip_log && (f = fopen(cfg_ip_log, "a"))) {
+		fprintf(f, "%u %s\n", t, inet_ntop(AF_INET, &addr, ip, sizeof(ip)));
+		if (fclose(f) != 0)
+			syslog(LOG_WARNING, "public IP log %s: %s", cfg_ip_log, strerror(errno));
+	}
+}
+
+static void pip_found(uint32_t addr)
+{
+	uint32_t now = (uint32_t)time(NULL);
+	char a[INET_ADDRSTRLEN], b[INET_ADDRSTRLEN];
+
+	pip_server = -1;
+	uloop_timeout_cancel(&pip_timeout);
+	pip_last_ok = now;
+	pip_error[0] = '\0';
+	if (pip_n && pip_log[pip_n - 1].addr == addr) {
+		pip_addr = addr;
+		return;
+	}
+	if (pip_n)
+		syslog(LOG_NOTICE, "public IP changed: %s -> %s",
+		       inet_ntop(AF_INET, &pip_log[pip_n - 1].addr, a, sizeof(a)),
+		       inet_ntop(AF_INET, &addr, b, sizeof(b)));
+	else
+		syslog(LOG_INFO, "public IP: %s", inet_ntop(AF_INET, &addr, b, sizeof(b)));
+	pip_addr = addr;
+	pip_since = now;
+	pip_log_add(now, addr);
+}
+
+/* Skip a (possibly compressed) DNS name; returns the offset after it, or 0. */
+static size_t dns_skip_name(const uint8_t *p, size_t n, size_t off)
+{
+	while (off < n) {
+		uint8_t l = p[off];
+
+		if (!l)
+			return off + 1;
+		if ((l & 0xc0) == 0xc0)
+			return off + 2 <= n ? off + 2 : 0;
+		off += 1 + l;
+	}
+	return 0;
+}
+
+static void pip_cb(struct uloop_fd *fd, unsigned int events)
+{
+	uint8_t p[512];
+	struct sockaddr_in from;
+	socklen_t fl = sizeof(from);
+	ssize_t n;
+	size_t off;
+	unsigned an, i;
+
+	(void)events;
+	while ((n = recvfrom(fd->fd, p, sizeof(p), 0, (struct sockaddr *)&from, &fl)) > 0) {
+		if (pip_server < 0 || n < 12 || (p[0] << 8 | p[1]) != pip_id || !(p[2] & 0x80) ||
+		    from.sin_port != htons(53) ||
+		    from.sin_addr.s_addr != inet_addr(pip_servers[pip_server].ip))
+			continue;
+		if (p[3] & 0x0f) {
+			snprintf(pip_error, sizeof(pip_error), "%s: DNS error %u", pip_servers[pip_server].name, p[3] & 0x0f);
+			continue;  /* the timeout moves on to the next server */
+		}
+		an = p[6] << 8 | p[7];
+		if (!(off = dns_skip_name(p, n, 12)) || (off += 4) > (size_t)n)
+			continue;
+		for (i = 0; i < an; i++) {
+			unsigned type, rdlen;
+
+			if (!(off = dns_skip_name(p, n, off)) || off + 10 > (size_t)n)
+				break;
+			type = p[off] << 8 | p[off + 1];
+			rdlen = p[off + 8] << 8 | p[off + 9];
+			off += 10;
+			if (off + rdlen > (size_t)n)
+				break;
+			if (type == 1 && rdlen == 4) {
+				uint32_t a;
+
+				memcpy(&a, p + off, 4);
+				pip_found(a);
+				return;
+			}
+			if (type == 16 && rdlen > 1 && p[off] < rdlen && p[off] < 32) {
+				char txt[32];
+				struct in_addr a;
+
+				memcpy(txt, p + off + 1, p[off]);
+				txt[p[off]] = '\0';
+				if (inet_pton(AF_INET, txt, &a) == 1) {
+					pip_found(a.s_addr);
+					return;
+				}
+			}
+			off += rdlen;
+		}
+		snprintf(pip_error, sizeof(pip_error), "%s: no address in the answer", pip_servers[pip_server].name);
+	}
+}
+
+static void pip_ask(int server)
+{
+	uint8_t q[64];
+	size_t qn = strlen((const char *)pip_servers[server].qname) + 1, len;
+	struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(53) };
+
+	pip_server = server;
+	pip_id = (uint16_t)(rand() ^ time(NULL));
+	memset(q, 0, 12);
+	q[0] = pip_id >> 8; q[1] = pip_id & 0xff;
+	q[2] = 0x01;           /* recursion desired */
+	q[5] = 1;              /* one question */
+	memcpy(q + 12, pip_servers[server].qname, qn);
+	len = 12 + qn;
+	q[len++] = pip_servers[server].qtype >> 8;  q[len++] = pip_servers[server].qtype & 0xff;
+	q[len++] = pip_servers[server].qclass >> 8; q[len++] = pip_servers[server].qclass & 0xff;
+	to.sin_addr.s_addr = inet_addr(pip_servers[server].ip);
+	if (sendto(pip_fd.fd, q, len, 0, (struct sockaddr *)&to, sizeof(to)) < 0)
+		snprintf(pip_error, sizeof(pip_error), "%s: %s", pip_servers[server].name, strerror(errno));
+	uloop_timeout_set(&pip_timeout, PIP_TIMEOUT_MS);
+}
+
+static void pip_timeout_cb(struct uloop_timeout *t)
+{
+	(void)t;
+	if (pip_server < 0)
+		return;
+	if (!pip_error[0] || strncmp(pip_error, pip_servers[pip_server].name, strlen(pip_servers[pip_server].name)))
+		snprintf(pip_error, sizeof(pip_error), "%s: no answer", pip_servers[pip_server].name);
+	if (pip_server + 1 < (int)ARRAY_SIZE(pip_servers))
+		pip_ask(pip_server + 1);
+	else
+		pip_server = -1;  /* both failed; try again at the next check */
+}
+
+static void pip_timer_cb(struct uloop_timeout *t)
+{
+	uloop_timeout_set(t, cfg_ip_every * 1000);
+	if (pip_server >= 0 || (uint32_t)time(NULL) < MIN_VALID_TIME)
+		return;
+	pip_last_check = (uint32_t)time(NULL);
+	pip_error[0] = '\0';
+	pip_ask(0);
+}
+
+static void pip_soon(void)
+{
+	if (pip_fd.fd >= 0)
+		uloop_timeout_set(&pip_timer, PIP_SOON_MS);
+}
+
+static bool pip_open(void)
+{
+	pip_fd.fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+	if (pip_fd.fd < 0) {
+		snprintf(pip_error, sizeof(pip_error), "socket: %s", strerror(errno));
+		return false;
+	}
+	srand((unsigned)time(NULL) ^ (unsigned)getpid());
+	pip_fd.cb = pip_cb;
+	uloop_fd_add(&pip_fd, ULOOP_READ);
+	pip_timer.cb = pip_timer_cb;
+	pip_timeout.cb = pip_timeout_cb;
+	uloop_timeout_set(&pip_timer, 10000);
+	return true;
+}
+
 static void sample_timer_cb(struct uloop_timeout *t)
 {
 	uloop_timeout_set(t, fine.interval * 1000);
@@ -1846,7 +2108,7 @@ static void query_ring(struct query_ctx *q, const struct ring *r, int64_t before
 
 		if (s->time < q->from || s->time > q->to || s->time >= before)
 			continue;
-		if (q->n == q->limit) {
+		if (q->n == q->limit || blob_len(b.head) >= QUERY_MAX_BYTES) {
 			q->truncated = true;  /* oldest first; continue with from=last.time+1 */
 			break;
 		}
@@ -1973,6 +2235,27 @@ static int m_status(struct ubus_context *ctx, struct ubus_object *obj,
 	}
 	if (cfg_signal && signal_error[0])
 		blobmsg_add_string(&b, "signal_error", signal_error);
+	if (cfg_ip_every || pip_n) {
+		void *t = blobmsg_open_table(&b, "public_ip");
+		char ip[INET_ADDRSTRLEN];
+
+		blobmsg_add_u8(&b, "enabled", pip_fd.fd >= 0);
+		blobmsg_add_u32(&b, "every", cfg_ip_every);
+		if (pip_addr) {
+			blobmsg_add_string(&b, "address", inet_ntop(AF_INET, &pip_addr, ip, sizeof(ip)));
+			blobmsg_add_u32(&b, "since", pip_since);
+		}
+		if (pip_last_check)
+			blobmsg_add_u32(&b, "last_check", pip_last_check);
+		if (pip_last_ok)
+			blobmsg_add_u32(&b, "last_ok", pip_last_ok);
+		blobmsg_add_u32(&b, "changes", pip_n);
+		if (cfg_ip_log)
+			blobmsg_add_string(&b, "log", cfg_ip_log);
+		if (pip_error[0])
+			blobmsg_add_string(&b, "error", pip_error);
+		blobmsg_close_table(&b, t);
+	}
 	if (cfg_plc_cco || cfg_plc_sta) {
 		void *t = blobmsg_open_table(&b, "powerline");
 
@@ -1994,7 +2277,31 @@ static int m_status(struct ubus_context *ctx, struct ubus_object *obj,
 	return ubus_send_reply(ctx, req, b.head);
 }
 
+/* Every recorded public address with the time it was first seen, oldest first. */
+static int m_ip_history(struct ubus_context *ctx, struct ubus_object *obj,
+                        struct ubus_request_data *req, const char *method,
+                        struct blob_attr *msg)
+{
+	void *a;
+	unsigned i;
+	char ip[INET_ADDRSTRLEN];
+
+	(void)obj; (void)method; (void)msg;
+	blob_buf_init(&b, 0);
+	a = blobmsg_open_array(&b, "changes");
+	for (i = 0; i < pip_n; i++) {
+		void *t = blobmsg_open_table(&b, NULL);
+
+		blobmsg_add_u32(&b, "time", pip_log[i].time);
+		blobmsg_add_string(&b, "address", inet_ntop(AF_INET, &pip_log[i].addr, ip, sizeof(ip)));
+		blobmsg_close_table(&b, t);
+	}
+	blobmsg_close_array(&b, a);
+	return ubus_send_reply(ctx, req, b.head);
+}
+
 static const struct ubus_method methods[] = {
+	UBUS_METHOD_NOARG("ip_history", m_ip_history),
 	UBUS_METHOD_NOARG("latest", m_latest),
 	UBUS_METHOD("query", m_query, query_policy),
 	UBUS_METHOD_NOARG("status", m_status),
@@ -2063,6 +2370,8 @@ static void usage(const char *prog)
 		"  -A mac       powerline rate: the HomePlug AV coordinator to ask (with -B)\n"
 		"  -B mac       powerline rate: our own powerline adapter (the station to report)\n"
 		"  -I iface     powerline rate: interface to ask on (default br-lan)\n"
+		"  -w seconds   check the public IP address this often (default 300, 0 = off)\n"
+		"  -W file      log of public IP changes, loaded at start and appended to\n"
 		"  -s socket    ubus socket path\n", prog);
 	exit(2);
 }
@@ -2073,7 +2382,7 @@ int main(int argc, char **argv)
 
 	static char coarse_default[PATH_MAX];
 
-	while ((opt = getopt(argc, argv, "H:P:i:n:c:N:f:F:S:s:GD:E:LgT:A:B:I:h")) != -1) {
+	while ((opt = getopt(argc, argv, "H:P:i:n:c:N:f:F:S:s:GD:E:LgT:A:B:I:w:W:h")) != -1) {
 		switch (opt) {
 		case 'H': cfg_host = optarg; break;
 		case 'P': cfg_port = optarg; break;
@@ -2105,6 +2414,13 @@ int main(int argc, char **argv)
 		case 'A': cfg_plc_cco = *optarg ? optarg : NULL; break;
 		case 'B': cfg_plc_sta = *optarg ? optarg : NULL; break;
 		case 'I': cfg_plc_iface = optarg; break;
+		case 'w': cfg_ip_every = parse_uint(optarg, "public IP interval", 0, 86400);
+			if (cfg_ip_every && cfg_ip_every < 60) {
+				fprintf(stderr, "public IP interval: 0 or at least 60\n");
+				return 2;
+			}
+			break;
+		case 'W': cfg_ip_log = *optarg ? optarg : NULL; break;
 		case 'D': cfg_flash_dir = *optarg ? optarg : NULL; break;
 		case 'E': cfg_flash_every = parse_uint(optarg, "flash interval", 300, 30 * 86400); break;
 		default: usage(argv[0]);
@@ -2154,6 +2470,10 @@ int main(int argc, char **argv)
 			syslog(LOG_INFO, "powerline rate: asking %s on %s for station %s",
 			       cfg_plc_cco, cfg_plc_iface, cfg_plc_sta);
 	}
+	pip_log_load();
+	if (cfg_ip_every && pip_open())
+		syslog(LOG_INFO, "public IP: checking every %us%s%s", cfg_ip_every,
+		       cfg_ip_log ? ", log " : "", cfg_ip_log ? cfg_ip_log : "");
 	if (cfg_flash_dir) {
 		flash_timer.cb = flash_timer_cb;
 		uloop_timeout_set(&flash_timer, cfg_flash_every * 1000);

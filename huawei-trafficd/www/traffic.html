@@ -809,6 +809,8 @@ function renderStatus(st, latest) {
   s.append(dot, b);
   let txt = ` · source ${st.source}`;
   if (latest) txt += ` · last sample ${tFull(latest.time)}`;
+  const ip = st.public_ip;
+  if (ip && ip.address) txt += ` · public IP ${ip.address} since ${tFull(ip.since)}`;
   if (!ok && st.last_error) txt += ` · ${st.last_error}`;
   s.append(document.createTextNode(txt));
 }
@@ -930,14 +932,28 @@ function renderRange() {
   }
 }
 
+// Public IP changes, from the daemon's change log (each entry: when an address was first seen).
+function ipEvents(changes, from, to) {
+  const ev = [];
+  for (let i = 0; i < changes.length; i++) {
+    const c = changes[i], prev = changes[i - 1];
+    if (c.time < from || c.time > to) continue;
+    ev.push(prev ? {t: c.time, kind: "ip", ev: "Public IP changed", d: `${prev.address} → ${c.address}`}
+                 : {t: c.time, kind: "ipfirst", ev: "Public IP recorded", d: `${c.address} (first check)`});
+  }
+  return ev;
+}
+
 function renderLog() {
-  const ev = connEvents(view.samples, view.from, view.to, view.spacing);
+  const ev = connEvents(view.samples, view.from, view.to, view.spacing)
+    .concat(ipEvents(view.ipChanges || [], view.from, view.to)).sort((x, y) => y.t - x.t);
   const counts = {};
   for (const e of ev) counts[e.kind] = (counts[e.kind] || 0) + 1;
   const names = {internet: ["internet outage", "internet outages"], powerline: ["powerline outage", "powerline outages"],
                  session: ["new session", "new sessions"], gap: ["collection gap", "collection gaps"],
                  status: ["status change", "status changes"], net: ["network type change", "network type changes"],
-                 cell: ["cell change", "cell changes"]};
+                 cell: ["cell change", "cell changes"], ip: ["public IP change", "public IP changes"],
+                 ipfirst: ["first public IP check", "first public IP checks"]};
   setText("logSum", ev.length ? Object.keys(names).filter(k => counts[k])
     .map(k => `${counts[k]} ${names[k][counts[k] === 1 ? 0 : 1]}`).join(" · ") + " in this range, newest first."
     : "No outages, reconnects, gaps or changes in this range.");
@@ -992,7 +1008,9 @@ async function load() {
     const samples = await fetchSamples(from - pad, to, tier);
     const oldest = [status.fine && status.fine.oldest, c && c.oldest].filter(Boolean);
     const fineOldest = status.fine && status.fine.oldest || Infinity;
-    view = {from, to, samples, baseB: b, histStart: oldest.length ? Math.min(...oldest) : 0,
+    let ipChanges = [];
+    try { ipChanges = (await rpc("ip_history")).changes; } catch (e) { /* older daemon */ }
+    view = {from, to, samples, ipChanges, baseB: b, histStart: oldest.length ? Math.min(...oldest) : 0,
             spacing: tier === "coarse" ? () => c.interval : t => t < fineOldest ? (c && c.interval || H) : status.fine.interval};
     renderRange();
     if (hoverIdx >= 0) setHover(-1);
