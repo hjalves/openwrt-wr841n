@@ -323,6 +323,20 @@ static bool looks_like_uuid(const char *s)
 	return s[36] == '\0' || s[36] == '.';
 }
 
+/* DHCP hostnames that name nothing: firmware placeholders such as the
+ * "localhost" of Samsung's Tizen TVs. Treated as if no hostname was sent, so
+ * any real name (UPnP, Cast, mDNS...) can take the device's name. */
+static bool placeholder_name(const char *s)
+{
+	static const char *const junk[] = { "localhost", "localhost.localdomain", "(none)", "none", "unknown", "null" };
+	unsigned i;
+
+	for (i = 0; i < sizeof(junk) / sizeof(junk[0]); i++)
+		if (!strcasecmp(s, junk[i]))
+			return true;
+	return false;
+}
+
 static void dev_set_name(struct dev *d, const char *name, uint8_t src)
 {
 	char clean[NAME_LEN];
@@ -334,6 +348,8 @@ static void dev_set_name(struct dev *d, const char *name, uint8_t src)
 		clean[l - 6] = '\0';
 	if (src == N_MDNS && looks_like_uuid(clean))
 		src = N_MDNS_ID;
+	if (src == N_DHCP && placeholder_name(clean))
+		return;
 	if (!clean[0] || nprio(src) < nprio(d->name_src))
 		return;
 	if (strcmp(d->name, clean) || d->name_src != src) {
@@ -404,6 +420,10 @@ static void state_load(void)
 			devs[i].signal = 0;
 			devs[i].via &= (uint8_t)~(V_WIFI | V_SELF);
 			devs[i].vendor = oui_lookup(devs[i].mac);  /* table may have changed */
+			if (devs[i].name_src == N_DHCP && placeholder_name(devs[i].name)) {
+				devs[i].name[0] = '\0';   /* stored before placeholders were ignored */
+				devs[i].name_src = N_NONE;
+			}
 		}
 		syslog(LOG_INFO, "loaded %u devices from %s", ndev, cfg_state);
 	}

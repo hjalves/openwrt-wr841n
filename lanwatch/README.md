@@ -4,7 +4,7 @@ A small "Fing"-like service for the OpenWrt access point. It lists every device 
 
 | | |
 |---|---|
-| Daemon | `lanwatch`, 28 KiB stripped |
+| Daemon | `lanwatch`, 28 KiB stripped (28,164 bytes) |
 | Links to | only libraries already on the router: `libubus`, `libubox`, `libiwinfo`, `libgcc_s`, uClibc |
 | Vendor table | `/usr/share/lanwatch/oui.bin`, 29 KB |
 | Page | `/www/devices.html`, about 12 KB |
@@ -49,6 +49,10 @@ The socket asks the kernel for **all-multicast** reception (`PACKET_MR_ALLMULTI`
 6. mDNS reverse lookup;
 7. NetBIOS;
 8. random-identifier mDNS names such as `c9a655a3-…`, used only when nothing else exists.
+
+**Placeholder DHCP hostnames are ignored:** `localhost`, `localhost.localdomain`, `(none)`, `none`, `unknown` and `null` are treated as if no hostname was sent. Samsung's Tizen TVs, for example, send `localhost`, which used to outrank the TV's real UPnP name (`[TV] Samsung`); once the TV got a static address it stopped asking for DHCP, so the placeholder could never be replaced. Placeholders already in the saved device list are dropped when it's loaded (since 2026-12-01).
+
+A name is replaced only by a source of the same or higher rank, so a device renamed through its usual source (for example its next DHCP request) shows the new name, but a name from a source that has gone silent stays until a source of the same rank or better says otherwise.
 
 **Details** come from: an mDNS model or Cast model, then the UPnP `modelName`, then the SSDP server header, then the DHCP vendor class, then "default gateway" for the router's default route.
 
