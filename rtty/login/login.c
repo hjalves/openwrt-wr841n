@@ -7,7 +7,8 @@
  * with crypt(), and starts that user's shell as a login shell. Three tries,
  * 3 s pause after a wrong password, 60 s to finish; accounts with an empty,
  * locked or missing password are refused (rtty's link has no TLS, so a
- * password is always required). Every attempt is logged (authpriv).
+ * password is always required). Every attempt is logged (authpriv); a failed
+ * one names the account only if it exists.
  */
 #include <crypt.h>
 #include <grp.h>
@@ -114,8 +115,13 @@ int main(int argc, char **argv)
 			syslog(LOG_ERR, "can't run %s", shell);
 			return 1;
 		}
-		syslog(LOG_WARNING, "failed login for '%s'%s", user,
-		       pw && hash && (!hash[0] || hash[0] == '*' || hash[0] == '!') ? " (no usable password)" : "");
+		/* Name the account only if it exists: an unknown "user name" is
+		 * often a password typed into the wrong field. */
+		if (pw)
+			syslog(LOG_WARNING, "failed login for '%s'%s", user,
+			       hash && (!hash[0] || hash[0] == '*' || hash[0] == '!') ? " (no usable password)" : "");
+		else
+			syslog(LOG_WARNING, "failed login for an unknown user name");
 		sleep(3);
 		if (pw && hash && !hash[0])
 			puts("This account has no password; set one first (passwd).");

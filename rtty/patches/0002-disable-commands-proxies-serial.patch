@@ -1,0 +1,89 @@
+diff -ruN a/src/command.c b/src/command.c
+--- a/src/command.c	2026-11-07 00:00:00.000000000 +0000
++++ b/src/command.c	2026-12-01 22:32:49.257518183 +0000
+@@ -22,6 +22,7 @@
+  * SOFTWARE.
+  */
+ 
++#include <stdbool.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -380,6 +381,19 @@
+             goto INVALID;
+     }
+ 
++    /* Disabled on this router: rtty runs remote commands as any named user,
++     * root included, without a password, and rttys's "Execute command" can
++     * be used by anyone who can open its web page (no TLS here). */
++    {
++        static bool logged;
++
++        if (!logged)
++            log_err("refused a remote command (disabled in this build)\n");
++        logged = true;
++        err = RTTY_CMD_ERR_PERMIT;
++        goto ERR;
++    }
++
+     if (!username[0]) {
+         err = RTTY_CMD_ERR_PERMIT;
+         goto ERR;
+diff -ruN a/src/rtty.c b/src/rtty.c
+--- a/src/rtty.c	2026-12-01 22:33:16.562902404 +0000
++++ b/src/rtty.c	2026-12-01 22:32:58.082900812 +0000
+@@ -332,6 +332,7 @@
+ 
+ static int parse_msg(struct rtty *rtty)
+ {
++    static unsigned int refused_logged;  /* message types already logged as refused */
+     struct buffer *rb = &rtty->rb;
+     int msgtype;
+     int msglen;
+@@ -398,8 +399,16 @@
+             break;
+ 
+         case MSG_TYPE_SERIAL_PORTS:
+-            if (serial_list_ports(rtty, buffer_data(rb), msglen) < 0)
+-                return -1;
++        case MSG_TYPE_SERIAL_OPEN:
++        case MSG_TYPE_TCP:
++        case MSG_TYPE_HTTP:
++            /* Disabled on this router: they reach the serial console (a root
++             * shell without a password), the router's own and the LAN's TCP
++             * and HTTP services, without any login on the router. Only the
++             * terminal (through login) and file transfer from it remain. */
++            if (!(refused_logged & (1u << msgtype)))
++                log_err("refused '%s' from the server (disabled in this build)\n", msg_type_name(msgtype));
++            refused_logged |= 1u << msgtype;
+             buffer_pull(rb, NULL, msglen);
+             break;
+ 
+@@ -409,17 +418,6 @@
+             buffer_pull(rb, NULL, msglen);
+             break;
+ 
+-        case MSG_TYPE_SERIAL_OPEN:
+-            if (serial_open(rtty, buffer_data(rb), msglen) < 0)
+-                return -1;
+-            buffer_pull(rb, NULL, msglen);
+-            break;
+-
+-        case MSG_TYPE_TCP:
+-            if (tcp_handle_msg(rtty, buffer_data(rb), msglen) < 0)
+-                return -1;
+-            buffer_pull(rb, NULL, msglen);
+-            break;
+ 
+         case MSG_TYPE_CMD:
+             if (run_command(rtty, buffer_data(rb), msglen) < 0)
+@@ -430,9 +428,6 @@
+         case MSG_TYPE_HEARTBEAT:
+             break;
+ 
+-        case MSG_TYPE_HTTP:
+-            http_request(rtty, msglen);
+-            break;
+ 
+         default:
+             /* never to here */

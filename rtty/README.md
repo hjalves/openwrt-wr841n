@@ -6,8 +6,8 @@
 
 | | |
 |---|---|
-| `rtty` | 74 KiB stripped (76,148 bytes), SHA-256 `4d500aab…7985aa0c`. Built in: libev 4.33 and inih r58; links only to the router's uClibc, `libutil`, `libm`, `libgcc_s` |
-| `login/login` | 7.5 KiB: a minimal `login(1)`, which this OpenWrt lacks (see below) |
+| `rtty` | 66 KiB stripped (67,892 bytes), SHA-256 `cad9c658…571ac063`. Built in: libev 4.33 and inih r58; links only to the router's uClibc, `libutil`, `libm`, `libgcc_s` |
+| `login/login` | 7.6 KiB (7,608 bytes), SHA-256 `5e047bda…9d4da6a1`: a minimal `login(1)`, which this OpenWrt lacks (see below) |
 | Flash | about 40 KB in the writable area (until it's in the firmware image) |
 | Server | `rttys` 5.6.0, the author's Docker image, on asus-arch |
 
@@ -15,14 +15,34 @@
 
 Everything between the router, `rttys` and your browser crosses the LAN in plain text: the terminal session, the password typed at the login prompt, transferred files. **LAN only.** Because of that:
 - a password is always required: rtty starts `login`, never a shell directly (its `-f`/`--shell` options aren't used);
+- **everything else rtty can do for the server is disabled** (`patches/0002-…`, below): stock rtty would run commands as root, open the serial console and proxy HTTP and TCP without any login on the router;
 - `rttys` accepts the router only with a device token (`token:` in its config, `rtty.main.token` on the router);
-- the web interface itself has no password (like the router's other pages): anyone on the LAN can open it and reach the login prompt, no further.
+- the web interface itself has no password (like the router's other pages): anyone on the LAN can open it and reach the login prompt. With the features above disabled, that's as far as it gets.
+
+**What rttys can ask of rtty, and what this build does:**
+
+| Feature | Stock rtty | This build |
+|---|---|---|
+| Terminal | a pseudo-terminal running `login` | same: needs the router's password |
+| File transfer | started from inside a logged-in terminal (`rtty -R`/`-S`) | same |
+| Execute command (`/api/cmd`) | runs a command **as any user named, root included, without a password** | refused: "operation not permitted" |
+| Serial ports | opens a serial port, e.g. `ttyATH0`, the console, which gives a root shell without a password | refused (dropped) |
+| HTTP proxy (`/api/web`) | fetches pages from addresses the router can reach, its own `127.0.0.1` included | refused (dropped) |
+| TCP forwarding (shares) | tunnels TCP to addresses the router can reach | refused (dropped) |
+
+Each refusal is logged on the router once per type (`refused 'http' from the server (disabled in this build)`).
+
+**History:** the first install, on 2026-12-01 at 22:10, had stock rtty's features. At about 22:23 a test through `rttys` ran `id` as root on the router without a password; rtty was stopped at once (22:23:38) and restarted at 22:33 with this build. Neither stock rtty nor `rttys` logs remote commands or proxy requests, so that window can't be checked for them. The router's log shows only terminal sessions in it: my tests, and others at 22:17 that went through `login`.
 
 A TLS build was measured on 2026-11-15: mbedTLS 3.6 made it 214 KiB.
 
 ## The parts
 
-**Router: `rtty`** with two changes (`patches/0001-reconnect-backoff-quiet-log.patch`). asus-arch sleeps for hours, and stock rtty retried every 5–14 s with two error lines per try, about 500 lines an hour, which would flood the router's small in-RAM log. Now:
+**Router: `rtty`** with two patches.
+
+`patches/0002-disable-commands-proxies-serial.patch` disables everything except the terminal and file transfer (table above): remote commands get rtty's own "permission denied" reply, and serial, HTTP and TCP messages are dropped. The unused code drops out of the binary (76,148 → 67,892 bytes).
+
+`patches/0001-reconnect-backoff-quiet-log.patch`: asus-arch sleeps for hours, and stock rtty retried every 5–14 s with two error lines per try, about 500 lines an hour, which would flood the router's small in-RAM log. Now:
 - it waits 5 s, then doubles up to **60 s** between tries, back to 5 s once connected;
 - it logs the disconnect and "retrying quietly" once, nothing while retrying, and "connected again" when it's back.
 
@@ -32,7 +52,7 @@ Tested by stopping `rttys` for 90 s: two lines on the drop, none while retrying,
 - it asks for a user name and password, and checks them with `crypt()` against `/etc/shadow` (root's MD5-crypt hash);
 - three tries, a 3 s pause after a wrong one, 60 s to finish;
 - empty, locked or missing passwords are refused, and `login -f` is never allowed;
-- every attempt is logged (`authpriv`: `failed login for 'root'`, `root logged in on /dev/pts/0`);
+- every attempt is logged (`authpriv`: `failed login for 'root'`, `root logged in on /dev/pts/0`). A failed attempt names the account only if it exists (`failed login for an unknown user name` otherwise), because an unknown "user name" is often a password typed into the wrong field: the first version logged one that way;
 - on success it starts the user's shell as a login shell.
 
 **Router: config** `/etc/config/rtty` (root-only; holds the token):
@@ -61,7 +81,7 @@ While asus-arch sleeps there's no terminal; rtty reconnects within a minute of i
 From the workspace root, with the OpenWrt SDK in `toolchain/` (see the top-level README):
 
 ```sh
-make -C rtty fetch   # unpack the sources into rtty/src/ (git-ignored), verify them, apply patches/
+make -C rtty fetch   # unpack the sources into rtty/src/ (git-ignored), verify them, apply patches/ in order
 make -C rtty         # build rtty/rtty and rtty/login/login
 ```
 
@@ -96,3 +116,4 @@ On the ARM64 VM, prefix both with `QEMU_LD_PREFIX=/opt/x86_64-root`. The build i
 - **Registration:** `rttys` logged `device 'wr841n' registered, group '' proto 6, heartbeat 30s`; the web interface lists it with 192.168.0.254 and its description.
 - **Terminal,** in headless Chromium at `/rtty/wr841n`: `OpenWrt login:`; a wrong password gave "Login incorrect" after 3 s and a log line; the right one gave `root@OpenWrt:~#` on `/dev/pts/0`; `exit` closed the session (`delete tty`).
 - **Reconnect:** see "The parts" above.
+- **Disabled features,** through `rttys` with this build: `/api/cmd` (`id` as root) answered "operation not permitted"; `/api/serial-ports` got no answer (rttys gave up after 10 s); `/api/web` to `127.0.0.1:80`, followed from inside the rttys container to its proxy port, timed out with nothing. The router logged each refusal once. The terminal test above was repeated with this build: same result.
