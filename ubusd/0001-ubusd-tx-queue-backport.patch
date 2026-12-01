@@ -1,0 +1,254 @@
+diff --git a/ubusd.c b/ubusd.c
+index 8903105..caf5750 100644
+--- a/ubusd.c
++++ b/ubusd.c
+@@ -31,8 +31,19 @@
+ 
+ static struct ubus_msg_buf *ubus_msg_ref(struct ubus_msg_buf *ub)
+ {
+-	if (ub->refcount == ~0)
+-		return ubus_msg_new(ub->data, ub->len, false);
++	struct ubus_msg_buf *new_ub;
++
++	if (ub->refcount == ~0) {
++		/* upstream c09e4f0, d8fec00: the copy needs the header, and takes
++		 * over the fd, which the external message's owner frees at once */
++		new_ub = ubus_msg_new(ub->data, ub->len, false);
++		if (!new_ub)
++			return NULL;
++		memcpy(&new_ub->hdr, &ub->hdr, sizeof(struct ubus_msghdr));
++		new_ub->fd = ub->fd;
++		ub->fd = -1;
++		return new_ub;
++	}
+ 
+ 	ub->refcount++;
+ 	return ub;
+@@ -121,62 +132,84 @@ static int ubus_msg_writev(int fd, struct ubus_msg_buf *ub, int offset)
+ 	}
+ }
+ 
+-static void ubus_msg_enqueue(struct ubus_client *cl, struct ubus_msg_buf *ub)
++static void ubus_msg_list_free(struct ubus_msg_buf_list *ubl)
+ {
+-	if (cl->tx_queue[cl->txq_tail])
+-		return;
++	list_del_init(&ubl->list);
++	ubus_msg_free(ubl->msg);
++	free(ubl);
++}
++
++/*
++ * Backport of upstream 4becbd6, c736e47, 4fc532c, 8bb523a, 09d2df4, 17f7861:
++ * the tx queue was a fixed array of 32 messages, and further messages were
++ * silently dropped, so a client waiting for one of them waited forever. It is
++ * now a list, limited to UBUS_CLIENT_MAX_TXQ_LEN bytes per client.
++ */
++static bool ubus_msg_enqueue(struct ubus_client *cl, struct ubus_msg_buf *ub)
++{
++	struct ubus_msg_buf_list *ubl;
+ 
+-	cl->tx_queue[cl->txq_tail] = ubus_msg_ref(ub);
+-	cl->txq_tail = (cl->txq_tail + 1) % ARRAY_SIZE(cl->tx_queue);
++	if (cl->txq_len + (int) sizeof(ub->hdr) + ub->len > UBUS_CLIENT_MAX_TXQ_LEN)
++		return false;
++
++	ubl = calloc(1, sizeof(*ubl));
++	if (!ubl)
++		return false;
++
++	INIT_LIST_HEAD(&ubl->list);
++	ubl->msg = ubus_msg_ref(ub);
++	if (!ubl->msg) {
++		free(ubl);
++		return false;
++	}
++
++	list_add_tail(&ubl->list, &cl->tx_queue);
++	cl->txq_len += ub->len + sizeof(ub->hdr);
++	return true;
+ }
+ 
+ /* takes the msgbuf reference */
+ void ubus_msg_send(struct ubus_client *cl, struct ubus_msg_buf *ub, bool free)
+ {
+ 	int written;
++	bool partial = false;
++
++	/* a client left with a half-written message is being disconnected */
++	if (cl->sock.eof)
++		goto out;
+ 
+-	if (!cl->tx_queue[cl->txq_cur]) {
++	if (list_empty(&cl->tx_queue)) {
+ 		written = ubus_msg_writev(cl->sock.fd, ub, 0);
+-		if (written >= ub->len + sizeof(ub->hdr))
++		if (written >= (int) (ub->len + sizeof(ub->hdr)))
+ 			goto out;
+ 
+ 		if (written < 0)
+ 			written = 0;
+ 
++		partial = written > 0;
+ 		cl->txq_ofs = written;
++		cl->txq_len = -written;
+ 
+ 		/* get an event once we can write to the socket again */
+ 		uloop_fd_add(&cl->sock, ULOOP_READ | ULOOP_WRITE | ULOOP_EDGE_TRIGGER);
+ 	}
+-	ubus_msg_enqueue(cl, ub);
++
++	/* dropping a whole message keeps the framing intact; a partly sent
++	 * one can't be completed: disconnect the client on the next event */
++	if (!ubus_msg_enqueue(cl, ub) && partial)
++		cl->sock.eof = true;
+ 
+ out:
+ 	if (free)
+ 		ubus_msg_free(ub);
+ }
+ 
+-static struct ubus_msg_buf *ubus_msg_head(struct ubus_client *cl)
+-{
+-	return cl->tx_queue[cl->txq_cur];
+-}
+-
+-static void ubus_msg_dequeue(struct ubus_client *cl)
+-{
+-	struct ubus_msg_buf *ub = ubus_msg_head(cl);
+-
+-	if (!ub)
+-		return;
+-
+-	ubus_msg_free(ub);
+-	cl->txq_ofs = 0;
+-	cl->tx_queue[cl->txq_cur] = NULL;
+-	cl->txq_cur = (cl->txq_cur + 1) % ARRAY_SIZE(cl->tx_queue);
+-}
+-
+ static void handle_client_disconnect(struct ubus_client *cl)
+ {
+-	while (ubus_msg_head(cl))
+-		ubus_msg_dequeue(cl);
++	struct ubus_msg_buf_list *ubl, *ubl2;
++
++	list_for_each_entry_safe(ubl, ubl2, &cl->tx_queue, list)
++		ubus_msg_list_free(ubl);
+ 
+ 	ubusd_proto_free_client(cl);
+ 	if (cl->pending_msg_fd >= 0)
+@@ -190,6 +223,7 @@ static void client_cb(struct uloop_fd *sock, unsigned int events)
+ {
+ 	struct ubus_client *cl = container_of(sock, struct ubus_client, sock);
+ 	struct ubus_msg_buf *ub;
++	struct ubus_msg_buf_list *ubl, *ubl2;
+ 	static struct iovec iov;
+ 	static struct {
+ 		struct cmsghdr h;
+@@ -207,14 +241,18 @@ static void client_cb(struct uloop_fd *sock, unsigned int events)
+ 	};
+ 
+ 	/* first try to tx more pending data */
+-	while ((ub = ubus_msg_head(cl))) {
++	list_for_each_entry_safe(ubl, ubl2, &cl->tx_queue, list) {
+ 		int written;
+ 
++		ub = ubl->msg;
++retry_writev:
+ 		written = ubus_msg_writev(sock->fd, ub, cl->txq_ofs);
+ 		if (written < 0) {
+ 			switch(errno) {
+ 			case EINTR:
++				goto retry_writev;
+ 			case EAGAIN:
++			case EACCES:
+ 				break;
+ 			default:
+ 				goto disconnect;
+@@ -223,15 +261,17 @@ static void client_cb(struct uloop_fd *sock, unsigned int events)
+ 		}
+ 
+ 		cl->txq_ofs += written;
++		cl->txq_len -= written;
+ 		if (cl->txq_ofs < ub->len + sizeof(ub->hdr))
+-			break;
++			goto retry_writev;	/* until EAGAIN (upstream b1b783c) */
+ 
+-		ubus_msg_dequeue(cl);
++		cl->txq_ofs = 0;
++		ubus_msg_list_free(ubl);
+ 	}
+ 
+ 	/* prevent further ULOOP_WRITE events if we don't have data
+ 	 * to send anymore */
+-	if (!ubus_msg_head(cl) && (events & ULOOP_WRITE))
++	if (list_empty(&cl->tx_queue) && (events & ULOOP_WRITE))
+ 		uloop_fd_add(sock, ULOOP_READ | ULOOP_EDGE_TRIGGER);
+ 
+ retry:
+@@ -241,7 +281,7 @@ retry:
+ 
+ 		fd_buf.fd = -1;
+ 
+-		iov.iov_base = &cl->hdrbuf + offset;
++		iov.iov_base = ((char *) &cl->hdrbuf) + offset;
+ 		iov.iov_len = sizeof(cl->hdrbuf) - offset;
+ 
+ 		if (cl->pending_msg_fd < 0) {
+@@ -301,7 +341,7 @@ retry:
+ 	}
+ 
+ out:
+-	if (!sock->eof || ubus_msg_head(cl))
++	if (!sock->eof || !list_empty(&cl->tx_queue))
+ 		return;
+ 
+ disconnect:
+diff --git a/ubusd.h b/ubusd.h
+index 1c6cd7f..1113582 100644
+--- a/ubusd.h
++++ b/ubusd.h
+@@ -22,7 +22,7 @@
+ #include "ubusd_obj.h"
+ #include "ubusmsg.h"
+ 
+-#define UBUSD_CLIENT_BACKLOG	32
++#define UBUS_CLIENT_MAX_TXQ_LEN	UBUS_MAX_MSGLEN
+ #define UBUS_OBJ_HASH_BITS	4
+ 
+ extern struct blob_buf b;
+@@ -35,14 +35,20 @@ struct ubus_msg_buf {
+ 	int len;
+ };
+ 
++struct ubus_msg_buf_list {
++	struct list_head list;
++	struct ubus_msg_buf *msg;
++};
++
+ struct ubus_client {
+ 	struct ubus_id id;
+ 	struct uloop_fd sock;
+ 
+ 	struct list_head objects;
+ 
+-	struct ubus_msg_buf *tx_queue[UBUSD_CLIENT_BACKLOG];
+-	unsigned int txq_cur, txq_tail, txq_ofs;
++	struct list_head tx_queue;
++	unsigned int txq_ofs;
++	int txq_len;
+ 
+ 	struct ubus_msg_buf *pending_msg;
+ 	int pending_msg_offset;
+diff --git a/ubusd_proto.c b/ubusd_proto.c
+index 991a70a..5b13d2b 100644
+--- a/ubusd_proto.c
++++ b/ubusd_proto.c
+@@ -446,6 +446,7 @@ struct ubus_client *ubusd_proto_new_client(int fd, uloop_fd_handler cb)
+ 		return NULL;
+ 
+ 	INIT_LIST_HEAD(&cl->objects);
++	INIT_LIST_HEAD(&cl->tx_queue);
+ 	cl->sock.fd = fd;
+ 	cl->sock.cb = cb;
+ 	cl->pending_msg_fd = -1;
