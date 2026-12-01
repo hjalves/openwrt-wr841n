@@ -7,7 +7,7 @@ USE_PROCD=1
 PROG=/usr/sbin/lanwatch
 
 start_service() {
-	local enabled interface device wifi sweep state_file
+	local enabled interface device wifi sweep state_file huawei_host huawei_user huawei_password huawei_every
 
 	config_load lanwatch
 	config_get_bool enabled main enabled 1
@@ -16,12 +16,21 @@ start_service() {
 	config_get wifi main wifi wlan0
 	config_get sweep main sweep 300
 	config_get state_file main state_file /srv/lanwatch/devices.dat
+	config_get huawei_host main huawei_host
+	config_get huawei_user main huawei_user admin
+	config_get huawei_password main huawei_password
+	config_get huawei_every main huawei_every 3600
 	. /lib/functions/network.sh
 	network_get_device device "$interface"
 	[ -n "$device" ] || device="br-$interface"
 
 	procd_open_instance
 	procd_set_param command "$PROG" -i "$device" -w "$wifi" -t "$sweep" -f "$state_file"
+	if [ -n "$huawei_host" ]; then
+		procd_append_param command -H "$huawei_host" -U "$huawei_user" -E "$huawei_every"
+		# the password goes in the environment, not on the command line (ps shows that)
+		[ -n "$huawei_password" ] && procd_set_param env LANWATCH_HUAWEI_PASSWORD="$huawei_password"
+	fi
 	procd_set_param respawn 3600 5 0
 	procd_close_instance
 }

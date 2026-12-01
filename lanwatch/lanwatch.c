@@ -46,6 +46,7 @@
 #include <libubox/blobmsg.h>
 #include <libubox/uloop.h>
 #include <libubox/usock.h>
+#include <libubox/utils.h>
 
 #define MAX_DEV        256
 #define NAME_LEN       48
@@ -64,9 +65,10 @@ static const char *const via_names[] = { "arp", "dhcp", "mdns", "ssdp", "netbios
 /* Name sources, in increasing priority. */
 /* Values are stored in the state file, so new sources are appended; their
  * ranking is in name_prio[] / info_prio[]. */
-enum { N_NONE, N_MDNS_ID, N_NBNS, N_MDNS_REV, N_MDNS, N_CAST, N_DHCP, N_SELF, N_UPNP };
-static const char *const name_src_names[] = { "", "mdns-id", "netbios", "mdns-reverse", "mdns", "cast", "dhcp", "self", "upnp" };
-static const uint8_t name_prio[] = { 0, 1, 2, 3, 4, 6, 7, 8, 5 };  /* UPnP: above mDNS, below Cast */
+enum { N_NONE, N_MDNS_ID, N_NBNS, N_MDNS_REV, N_MDNS, N_CAST, N_DHCP, N_SELF, N_UPNP, N_HUAWEI };
+static const char *const name_src_names[] = { "", "mdns-id", "netbios", "mdns-reverse", "mdns", "cast", "dhcp", "self", "upnp", "huawei-dhcp" };
+/* Ranks: self > DHCP seen here > the Huawei's DHCP leases > Cast > UPnP > mDNS > ... */
+static const uint8_t name_prio[] = { 0, 1, 2, 3, 4, 6, 8, 9, 5, 7 };
 
 /* Info sources, in increasing priority. */
 enum { I_NONE, I_GATEWAY, I_DHCP, I_SSDP, I_MODEL, I_SELF, I_UPNP };
@@ -348,7 +350,7 @@ static void dev_set_name(struct dev *d, const char *name, uint8_t src)
 		clean[l - 6] = '\0';
 	if (src == N_MDNS && looks_like_uuid(clean))
 		src = N_MDNS_ID;
-	if (src == N_DHCP && placeholder_name(clean))
+	if ((src == N_DHCP || src == N_HUAWEI) && placeholder_name(clean))
 		return;
 	if (!clean[0] || nprio(src) < nprio(d->name_src))
 		return;
@@ -420,7 +422,7 @@ static void state_load(void)
 			devs[i].signal = 0;
 			devs[i].via &= (uint8_t)~(V_WIFI | V_SELF);
 			devs[i].vendor = oui_lookup(devs[i].mac);  /* table may have changed */
-			if (devs[i].name_src == N_DHCP && placeholder_name(devs[i].name)) {
+			if ((devs[i].name_src == N_DHCP || devs[i].name_src == N_HUAWEI) && placeholder_name(devs[i].name)) {
 				devs[i].name[0] = '\0';   /* stored before placeholders were ignored */
 				devs[i].name_src = N_NONE;
 			}
@@ -1162,6 +1164,371 @@ static void upnp_offer(const uint8_t *mac, uint32_t ip, uint16_t port, const cha
 }
 
 /* ------------------------------------------------------------------ */
+/* The Huawei's DHCP lease names (optional: needs its admin password) */
+/* ------------------------------------------------------------------ */
+/*
+ * The Huawei B310s-22 (HiLink) lists its DHCP clients, with the host name
+ * each one sent, at /api/dhcp/dhcp-host-info, for an admin session only.
+ * Every cfg_hw_every seconds: get a session cookie and token
+ * (webserver/SesTokInfo), log in with password_type 4
+ * (base64(sha256hex(user + base64(sha256hex(password)) + token))), read the
+ * list, log out. One request at a time on the event loop. Names go to devices
+ * already known, ranked like DHCP; nothing else is changed. A refused login
+ * stops it until lanwatch restarts (the Huawei locks out repeated failures).
+ */
+#define HW_BODY     16384
+#define HW_TIMEOUT  5000
+
+static const char *cfg_hw_host, *cfg_hw_user = "admin", *cfg_hw_pass;
+static unsigned cfg_hw_every = 3600;
+
+enum { HW_IDLE, HW_TOKEN, HW_LOGIN, HW_HOSTS, HW_LOGOUT };
+static struct {
+	struct uloop_fd fd;
+	struct uloop_timeout timeout, timer;
+	int stage;
+	bool connecting, stopped;
+	char cookie[160], token[80];
+	char req[1024];
+	size_t req_len, sent, len;
+	char buf[HW_BODY + 1];
+	uint32_t last_ok, last_try;
+	unsigned names, leases;
+	char error[96];
+} hw;
+
+/* SHA-256, as lowercase hex (FIPS 180-4; small and plain). */
+static void sha256_hex(const void *data, size_t len, char out[65])
+{
+	static const uint32_t K[64] = {
+		0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+		0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+		0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+		0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+		0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+		0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+		0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+		0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2 };
+	uint32_t h[8] = { 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19 };
+	const uint8_t *p = data;
+	uint8_t blk[64];
+	uint64_t bits = (uint64_t)len * 8;
+	size_t off = 0;
+	int done = 0, i;
+
+#define ROR(x, n) ((x) >> (n) | (x) << (32 - (n)))
+	while (done < 2) {
+		uint32_t w[64], a, b2, c, d, e, f, g, hh, t1, t2;
+		size_t take = len - off < 64 ? len - off : 64;
+
+		memset(blk, 0, 64);
+		memcpy(blk, p + off, take);
+		off += take;
+		if (take < 64) {  /* last data block: padding, and the length if it fits */
+			if (done == 0 && (take || off == len))
+				blk[take] = 0x80;
+			if (take < 56 || done == 1) {
+				for (i = 0; i < 8; i++)
+					blk[56 + i] = (uint8_t)(bits >> (56 - 8 * i));
+				done = 2;
+			} else {
+				done = 1;  /* the length goes in one more block */
+			}
+		}
+		for (i = 0; i < 16; i++)
+			w[i] = (uint32_t)blk[4 * i] << 24 | (uint32_t)blk[4 * i + 1] << 16 | (uint32_t)blk[4 * i + 2] << 8 | blk[4 * i + 3];
+		for (; i < 64; i++)
+			w[i] = w[i - 16] + (ROR(w[i - 15], 7) ^ ROR(w[i - 15], 18) ^ w[i - 15] >> 3) + w[i - 7] +
+			       (ROR(w[i - 2], 17) ^ ROR(w[i - 2], 19) ^ w[i - 2] >> 10);
+		a = h[0]; b2 = h[1]; c = h[2]; d = h[3]; e = h[4]; f = h[5]; g = h[6]; hh = h[7];
+		for (i = 0; i < 64; i++) {
+			t1 = hh + (ROR(e, 6) ^ ROR(e, 11) ^ ROR(e, 25)) + ((e & f) ^ (~e & g)) + K[i] + w[i];
+			t2 = (ROR(a, 2) ^ ROR(a, 13) ^ ROR(a, 22)) + ((a & b2) ^ (a & c) ^ (b2 & c));
+			hh = g; g = f; f = e; e = d + t1; d = c; c = b2; b2 = a; a = t1 + t2;
+		}
+		h[0] += a; h[1] += b2; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+		if (take == 64 && off == len && done == 0)
+			continue;  /* data ended on a block boundary: padding block next */
+	}
+#undef ROR
+	for (i = 0; i < 8; i++)
+		snprintf(out + 8 * i, 9, "%08x", h[i]);
+}
+
+static void hw_close(void)
+{
+	uloop_timeout_cancel(&hw.timeout);
+	if (hw.fd.fd >= 0) {
+		uloop_fd_delete(&hw.fd);
+		close(hw.fd.fd);
+		hw.fd.fd = -1;
+	}
+}
+
+static void hw_fail(const char *why)
+{
+	hw_close();
+	snprintf(hw.error, sizeof(hw.error), "%s", why);
+	hw.stage = HW_IDLE;
+	uloop_timeout_set(&hw.timer, cfg_hw_every * 1000);
+}
+
+/* Value of an HTTP response header (case-insensitive name), up to ';' or CR. */
+static bool hw_header(const char *hdrs, const char *name, char *out, size_t size, bool to_semicolon)
+{
+	const char *p = hdrs;
+	size_t nl = strlen(name), o = 0;
+
+	while ((p = strstr(p, "\r\n"))) {
+		p += 2;
+		if (!strncasecmp(p, name, nl) && p[nl] == ':') {
+			p += nl + 1;
+			while (*p == ' ')
+				p++;
+			while (*p && *p != '\r' && !(to_semicolon && *p == ';') && o + 1 < size)
+				out[o++] = *p++;
+			out[o] = '\0';
+			return o > 0;
+		}
+	}
+	return false;
+}
+
+/* Fill hw.req for the current stage and connect. */
+static void hw_send(const char *method, const char *path, const char *body, const char *token)
+{
+	char ip[16], hdr[160] = "";
+	int fd;
+
+	snprintf(ip, sizeof(ip), "%s", cfg_hw_host);
+	if (token && *token)
+		snprintf(hdr, sizeof(hdr), "__RequestVerificationToken: %s\r\n", token);
+	hw.req_len = (size_t)snprintf(hw.req, sizeof(hw.req),
+		"%s %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: lanwatch\r\nConnection: close\r\n%s%s%s%s"
+		"Content-Type: application/xml\r\nContent-Length: %u\r\n\r\n%s",
+		method, path, ip, *hw.cookie ? "Cookie: " : "", hw.cookie, *hw.cookie ? "\r\n" : "", hdr,
+		(unsigned)(body ? strlen(body) : 0), body ? body : "");
+	if (hw.req_len >= sizeof(hw.req)) {
+		hw_fail("request too long");
+		return;
+	}
+	fd = usock(USOCK_TCP | USOCK_NONBLOCK | USOCK_NUMERIC | USOCK_IPV4ONLY, ip, "80");
+	if (fd < 0) {
+		hw_fail("can't connect to the Huawei");
+		return;
+	}
+	hw.fd.fd = fd;
+	hw.connecting = true;
+	hw.sent = hw.len = 0;
+	uloop_fd_add(&hw.fd, ULOOP_WRITE);
+	uloop_timeout_set(&hw.timeout, HW_TIMEOUT);
+}
+
+/* The DHCP lease list: <Host>...<ClientHw>MAC</ClientHw>...<ClientName>name</ClientName>...</Host> */
+static void hw_hosts(char *body)
+{
+	char *h = body, *end, name[NAME_LEN], hwaddr[24];
+	unsigned leases = 0, named = 0, m[6], i;
+
+	while ((h = strstr(h, "<Host>")) && (end = strstr(h, "</Host>"))) {
+		*end = '\0';
+		if (xml_tag(h, "ClientHw", hwaddr, sizeof(hwaddr)) &&
+		    sscanf(hwaddr, "%2x:%2x:%2x:%2x:%2x:%2x", &m[0], &m[1], &m[2], &m[3], &m[4], &m[5]) == 6) {
+			uint8_t mac[6];
+			struct dev *d;
+
+			for (i = 0; i < 6; i++)
+				mac[i] = (uint8_t)m[i];
+			leases++;
+			if (xml_tag(h, "ClientName", name, sizeof(name)) && (d = dev_find(mac))) {
+				dev_set_name(d, name, N_HUAWEI);
+				named += d->name_src == N_HUAWEI;
+			}
+		}
+		h = end + 7;
+	}
+	hw.leases = leases;
+	hw.names = named;
+}
+
+static void hw_done(void)
+{
+	char *body = NULL, code[12] = "", tok[80];
+	bool ok;
+
+	hw_close();
+	hw.buf[hw.len] = '\0';
+	ok = hw.len > 12 && !strncmp(hw.buf, "HTTP/1.", 7) && !strncmp(hw.buf + 8, " 200", 4) &&
+	     (body = strstr(hw.buf, "\r\n\r\n"));
+	if (!ok) {
+		if (hw.stage == HW_LOGOUT) {  /* the list is in; a failed logout just expires */
+			hw.stage = HW_IDLE;
+			uloop_timeout_set(&hw.timer, cfg_hw_every * 1000);
+			return;
+		}
+		hw_fail(hw.len ? "unexpected answer from the Huawei" : "no answer from the Huawei");
+		return;
+	}
+	body[2] = '\0';   /* split headers / body */
+	body += 4;
+	if (xml_tag(body, "code", code, sizeof(code)) && hw.stage != HW_LOGOUT) {
+		/* <error><code>…</code>: 108006/108002/108007 and friends are login errors */
+		if (hw.stage == HW_LOGIN && !strncmp(code, "1080", 4)) {
+			hw.stopped = true;
+			snprintf(hw.error, sizeof(hw.error), "login refused (Huawei error %s); not retrying until restart", code);
+			syslog(LOG_WARNING, "huawei: %s", hw.error);
+			hw_close();
+			hw.stage = HW_IDLE;
+			return;
+		}
+		snprintf(tok, sizeof(tok), "Huawei error %s", code);
+		hw_fail(tok);
+		return;
+	}
+	switch (hw.stage) {
+	case HW_TOKEN:
+		if (!xml_tag(body, "SesInfo", hw.cookie, sizeof(hw.cookie)) || !xml_tag(body, "TokInfo", hw.token, sizeof(hw.token))) {
+			hw_fail("no session token from the Huawei");
+			return;
+		}
+		{
+			char h1[65], b1[100], *cat, h2[65], proof[100], xml[400];
+			size_t n = strlen(cfg_hw_user) + 100 + strlen(hw.token) + 1;
+
+			sha256_hex(cfg_hw_pass, strlen(cfg_hw_pass), h1);
+			b64_encode(h1, 64, b1, sizeof(b1));
+			if (!(cat = malloc(n))) {
+				hw_fail("out of memory");
+				return;
+			}
+			snprintf(cat, n, "%s%s%s", cfg_hw_user, b1, hw.token);
+			sha256_hex(cat, strlen(cat), h2);
+			memset(cat, 0, n);
+			free(cat);
+			b64_encode(h2, 64, proof, sizeof(proof));
+			snprintf(xml, sizeof(xml), "<?xml version=\"1.0\" encoding=\"UTF-8\"?><request><Username>%s</Username>"
+			         "<Password>%s</Password><password_type>4</password_type></request>", cfg_hw_user, proof);
+			hw.stage = HW_LOGIN;
+			hw_send("POST", "/api/user/login", xml, hw.token);
+		}
+		return;
+	case HW_LOGIN:
+		if (!strstr(body, "<response>OK</response>")) {
+			hw_fail("login not confirmed by the Huawei");
+			return;
+		}
+		hw_header(hw.buf, "Set-Cookie", hw.cookie, sizeof(hw.cookie), true);
+		if (!hw_header(hw.buf, "__RequestVerificationTokenone", hw.token, sizeof(hw.token), false))
+			hw_header(hw.buf, "__RequestVerificationToken", hw.token, sizeof(hw.token), false);
+		hw.stage = HW_HOSTS;
+		hw_send("GET", "/api/dhcp/dhcp-host-info", NULL, NULL);
+		return;
+	case HW_HOSTS:
+		hw_hosts(body);
+		hw.last_ok = now_s();
+		hw.error[0] = '\0';
+		hw.stage = HW_LOGOUT;
+		hw_send("POST", "/api/user/logout", "<?xml version=\"1.0\" encoding=\"UTF-8\"?><request><Logout>1</Logout></request>", hw.token);
+		return;
+	case HW_LOGOUT:
+	default:
+		hw.stage = HW_IDLE;
+		hw.cookie[0] = hw.token[0] = '\0';
+		uloop_timeout_set(&hw.timer, cfg_hw_every * 1000);
+		return;
+	}
+}
+
+/* The Huawei may keep the connection open after answering: a response is
+ * complete once its headers and Content-Length bytes of body are in. */
+static bool hw_complete(void)
+{
+	char *e, cl[16], save;
+	bool have;
+
+	hw.buf[hw.len] = '\0';
+	if (!(e = strstr(hw.buf, "\r\n\r\n")))
+		return false;
+	save = e[2];
+	e[2] = '\0';
+	have = hw_header(hw.buf, "Content-Length", cl, sizeof(cl), false);
+	e[2] = save;
+	return have && hw.len >= (size_t)(e + 4 - hw.buf) + strtoul(cl, NULL, 10);
+}
+
+static void hw_timeout_cb(struct uloop_timeout *to)
+{
+	(void)to;
+	hw.len = 0;
+	hw_done();
+}
+
+static void hw_fd_cb(struct uloop_fd *fd, unsigned int events)
+{
+	ssize_t n;
+
+	if (hw.connecting) {
+		int err = 0;
+		socklen_t el = sizeof(err);
+
+		if (fd->error || getsockopt(fd->fd, SOL_SOCKET, SO_ERROR, &err, &el) || err) {
+			hw.len = 0;
+			hw_done();
+			return;
+		}
+		if (!(events & ULOOP_WRITE))
+			return;
+		while (hw.sent < hw.req_len) {
+			n = send(fd->fd, hw.req + hw.sent, hw.req_len - hw.sent, MSG_NOSIGNAL);
+			if (n < 0 && (errno == EAGAIN || errno == EINTR))
+				return;
+			if (n <= 0) {
+				hw.len = 0;
+				hw_done();
+				return;
+			}
+			hw.sent += (size_t)n;
+		}
+		memset(hw.req, 0, sizeof(hw.req));  /* it held the login proof */
+		hw.connecting = false;
+		uloop_fd_delete(fd);
+		uloop_fd_add(fd, ULOOP_READ);
+		return;
+	}
+	for (;;) {
+		if (hw.len >= HW_BODY) {
+			hw_done();
+			return;
+		}
+		n = recv(fd->fd, hw.buf + hw.len, HW_BODY - hw.len, 0);
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n < 0 && errno == EAGAIN)
+			return;
+		if (n <= 0) {
+			hw_done();
+			return;
+		}
+		hw.len += (size_t)n;
+		if (hw_complete()) {
+			hw_done();
+			return;
+		}
+	}
+}
+
+static void hw_timer_cb(struct uloop_timeout *t)
+{
+	(void)t;
+	if (hw.stopped || hw.stage != HW_IDLE)
+		return;
+	hw.last_try = now_s();
+	hw.cookie[0] = hw.token[0] = '\0';
+	hw.stage = HW_TOKEN;
+	hw_send("GET", "/api/webserver/SesTokInfo", NULL, NULL);
+}
+
+/* ------------------------------------------------------------------ */
 /* Active discovery                                                   */
 /* ------------------------------------------------------------------ */
 
@@ -1431,7 +1798,7 @@ static int m_devices(struct ubus_context *ctx, struct ubus_object *obj,
 			blobmsg_add_string(&b, "ip", inet_ntop(AF_INET, &d->ip, ip, sizeof(ip)));
 		if (d->name[0]) {
 			blobmsg_add_string(&b, "name", d->name);
-			blobmsg_add_string(&b, "name_source", name_src_names[d->name_src < 9 ? d->name_src : 0]);
+			blobmsg_add_string(&b, "name_source", name_src_names[d->name_src < sizeof(name_src_names) / sizeof(name_src_names[0]) ? d->name_src : 0]);
 		}
 		oui_name(d->vendor, vendor, sizeof(vendor));
 		if (vendor[0])
@@ -1486,6 +1853,25 @@ static int m_status(struct ubus_context *ctx, struct ubus_object *obj,
 		blobmsg_add_string(&b, "state_file", cfg_state);
 		blobmsg_add_u32(&b, "last_save", last_save);
 	}
+	if (cfg_hw_host) {
+		void *t = blobmsg_open_table(&b, "huawei");
+
+		blobmsg_add_string(&b, "host", cfg_hw_host);
+		blobmsg_add_u8(&b, "enabled", cfg_hw_pass && !hw.stopped);
+		blobmsg_add_u32(&b, "interval", cfg_hw_every);
+		if (hw.last_try)
+			blobmsg_add_u32(&b, "last_try", hw.last_try);
+		if (hw.last_ok) {
+			blobmsg_add_u32(&b, "last_ok", hw.last_ok);
+			blobmsg_add_u32(&b, "leases", hw.leases);
+			blobmsg_add_u32(&b, "names", hw.names);
+		}
+		if (!cfg_hw_pass)
+			blobmsg_add_string(&b, "error", "no password (LANWATCH_HUAWEI_PASSWORD)");
+		else if (hw.error[0])
+			blobmsg_add_string(&b, "error", hw.error);
+		blobmsg_close_table(&b, t);
+	}
 	return ubus_send_reply(ctx, req, b.head);
 }
 
@@ -1520,6 +1906,10 @@ static void usage(const char *prog)
 		"  -f file      keep the device list in file (written on new devices, daily, on stop)\n"
 		"  -o file      vendor table (default /usr/share/lanwatch/oui.bin)\n"
 		"  -t seconds   ARP sweep interval (default 300, minimum 60)\n"
+		"  -H address   also read the Huawei's DHCP lease names (IPv4 address; admin\n"
+		"               password in the environment variable LANWATCH_HUAWEI_PASSWORD)\n"
+		"  -U user      Huawei admin user (default admin)\n"
+		"  -E seconds   read the Huawei's leases this often (default 3600, minimum 300)\n"
 		"  -s socket    ubus socket path\n", prog);
 	exit(2);
 }
@@ -1529,7 +1919,7 @@ int main(int argc, char **argv)
 	int opt;
 	struct sockaddr_in any;
 
-	while ((opt = getopt(argc, argv, "i:w:f:o:t:s:h")) != -1) {
+	while ((opt = getopt(argc, argv, "i:w:f:o:t:s:H:U:E:h")) != -1) {
 		switch (opt) {
 		case 'i': cfg_if = optarg; break;
 		case 'w': cfg_wifi = optarg; break;
@@ -1541,6 +1931,13 @@ int main(int argc, char **argv)
 				usage(argv[0]);
 			break;
 		case 's': cfg_socket = optarg; break;
+		case 'H': cfg_hw_host = *optarg ? optarg : NULL; break;
+		case 'U': cfg_hw_user = optarg; break;
+		case 'E':
+			cfg_hw_every = (unsigned)strtoul(optarg, NULL, 10);
+			if (cfg_hw_every < 300 || cfg_hw_every > 86400)
+				usage(argv[0]);
+			break;
 		default: usage(argv[0]);
 		}
 	}
@@ -1560,6 +1957,19 @@ int main(int argc, char **argv)
 	}
 	hc.fd.fd = -1;
 	hc.cur = -1;
+	hw.fd.fd = -1;
+	if (cfg_hw_host) {
+		struct in_addr a;
+		const char *pw = getenv("LANWATCH_HUAWEI_PASSWORD");
+
+		if (inet_pton(AF_INET, cfg_hw_host, &a) != 1)
+			usage(argv[0]);
+		if (pw && *pw) {
+			cfg_hw_pass = strdup(pw);
+			memset((char *)pw, 0, strlen(pw));  /* also wipes it from /proc/<pid>/environ */
+			unsetenv("LANWATCH_HUAWEI_PASSWORD");
+		}
+	}
 	oui_load();
 	state_load();
 
@@ -1586,6 +1996,13 @@ int main(int argc, char **argv)
 	sweep_timer.cb = sweep_cb;
 	step_timer.cb = step_cb;
 	uloop_timeout_set(&sweep_timer, 2000);
+	if (cfg_hw_host && cfg_hw_pass) {
+		hw.fd.cb = hw_fd_cb;
+		hw.timeout.cb = hw_timeout_cb;
+		hw.timer.cb = hw_timer_cb;
+		uloop_timeout_set(&hw.timer, 60 * 1000);  /* after the first sweep has found the devices */
+		syslog(LOG_INFO, "reading DHCP lease names from the Huawei at %s every %us", cfg_hw_host, cfg_hw_every);
+	}
 	syslog(LOG_INFO, "watching %s, sweeping every %us", cfg_if, cfg_sweep);
 
 	uloop_run();
