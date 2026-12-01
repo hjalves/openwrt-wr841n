@@ -716,12 +716,17 @@ async function viewMaintenance(v) {
   // Backup
   const dl = el("button", {class: "primary", text: "Download backup"});
   dl.onclick = () => busy(dl, async () => {
-    // cgi-io's own backup download is broken in 15.05 (truncated chunked reply), so: create, read as base64, delete
+    // cgi-io's own backup download stalls in 15.05 (like any long reply), so: create, read in slices, delete
     const tmp = "/tmp/admin-backup.tar.gz";
     try {
       await helper("backup", tmp);
-      const r = await call("file", "read", {path: tmp, base64: true}).finally(() => exec("/bin/rm", ["-f", tmp]).catch(() => {}));
-      const bin = Uint8Array.from(atob(r.data.replace(/\s/g, "")), ch => ch.charCodeAt(0));
+      let bin;
+      try {
+        const {size} = await call("file", "stat", {path: tmp});
+        bin = await readBytes(tmp, size, f => { dl.textContent = `Downloading… ${Math.round(f * 100)} %`; });
+      } finally {
+        await exec("/bin/rm", ["-f", tmp]).catch(() => {});
+      }
       const b = await call("system", "board"), day = new Date().toISOString().slice(0, 10);
       const a = el("a", {href: URL.createObjectURL(new Blob([bin], {type: "application/gzip"})), download: `backup-${b.hostname}-${day}.tar.gz`});
       document.body.append(a); a.click(); a.remove();
@@ -807,8 +812,11 @@ async function viewMaintenance(v) {
 }
 
 /* ---------- Files (read-only) ---------- */
-const READ_MAX = 262143;                      // rpcd's file.read refuses 256 KiB and more
-const CHUNK = 196608, CHUNK_TMP = "/tmp/.admin-download";
+// uhttpd 15.05 can stall long /ubus replies under load and holds each one several times in
+// RAM, so files are read 40 KB at a time (~55 KB with base64): one file.read up to READ_MAX,
+// else slices through /tmp.
+const READ_MAX = 40960, CHUNK_TMP = "/tmp/.admin-download";
+const VIEW_MAX = 262144;                      // larger files are only offered for download
 const NO_READ = /^\/(proc|sys|dev)(\/|$)/;    // pseudo-files there can block forever
 const NO_OVERLAY = /^\/(tmp|var|proc|sys|dev|overlay|rom|mnt)(\/|$)/;
 const MONTHS = {Jan: 1, Feb: 2, Mar: 3, Apr: 4, May: 5, Jun: 6, Jul: 7, Aug: 8, Sep: 9, Oct: 10, Nov: 11, Dec: 12};
@@ -833,14 +841,14 @@ function parseLs(out) {
   });
 }
 
-// Read a whole file as bytes: one file.read up to READ_MAX, else slice by slice through /tmp.
+// Read a whole file as bytes: one file.read up to READ_MAX, else READ_MAX-sized slices through /tmp.
 async function readBytes(path, size, onprogress) {
   if (size <= READ_MAX) return b64bytes((await call("file", "read", {path, base64: true})).data || "");
   const out = new Uint8Array(size);
   let off = 0;
   try {
     for (let i = 0; off < size; i++) {
-      const r = await exec("/bin/dd", [`if=${path}`, `of=${CHUNK_TMP}`, "bs=65536", `skip=${i * 3}`, "count=3"]);
+      const r = await exec("/bin/dd", [`if=${path}`, `of=${CHUNK_TMP}`, `bs=${READ_MAX}`, `skip=${i}`, "count=1"]);
       if (r.code) throw new Error((r.stderr || "dd failed").trim());
       const part = b64bytes((await call("file", "read", {path: CHUNK_TMP, base64: true})).data || "");
       if (!part.length) break;
@@ -902,7 +910,7 @@ async function viewFiles(v) {
       } catch (err) { toast(err.message); }
       dl.textContent = "Download";
     });
-    if (e.size > READ_MAX) return body.replaceChildren(el("p", {class: "hint", text: `Too large to show here (over 256 KB). Download it instead.`}));
+    if (e.size > VIEW_MAX) return body.replaceChildren(el("p", {class: "hint", text: `Too large to show here (over 256 KB). Download it instead.`}));
     try {
       const bytes = await readBytes(path, e.size);
       if (bytes.subarray(0, 8192).includes(0)) return body.replaceChildren(el("p", {class: "hint", text: "Binary file: download it to look at it."}));

@@ -1,0 +1,40 @@
+#!/bin/sh
+# uhttpd-watchdog: restart uhttpd when it stops answering. Run from cron every minute.
+#
+# uhttpd 2015-11-08 (OpenWrt 15.05) can hang under load: it was seen looping at
+# 100% CPU with its listen queue full, ignoring SIGTERM, so no page answered
+# until it was killed. This asks http://127.0.0.1/ for a small page and, while
+# waiting, measures uhttpd's CPU use. It restarts uhttpd (SIGKILL, then start)
+# when the request gets no answer within 10 s and either uhttpd used the CPU
+# almost the whole time, or the previous check failed too. A single slow check
+# alone doesn't count: a few stalled clients can hold every request slot for
+# up to 30 s (network_timeout).
+
+WAIT=10
+FAILED=/tmp/.uhttpd-watchdog.failed
+
+pid=$(pidof uhttpd) || exit 0          # not running: procd or an admin's business
+cpu() { set -- $(cut -d' ' -f14,15 /proc/$1/stat 2>/dev/null); echo $(( ${1:-0} + ${2:-0} )); }
+t0=$(cpu "$pid")
+
+wget -q -O /dev/null http://127.0.0.1/favicon.svg 2>/dev/null &
+w=$!
+i=0
+while kill -0 $w 2>/dev/null && [ $i -lt $WAIT ]; do sleep 1; i=$((i + 1)); done
+if ! kill -0 $w 2>/dev/null && wait $w; then
+	rm -f $FAILED
+	exit 0
+fi
+kill $w 2>/dev/null
+
+busy=$(( $(cpu "$pid") - t0 ))         # clock ticks (100 per second)
+if [ $busy -lt $(( i * 90 )) ] && [ ! -e $FAILED ]; then
+	touch $FAILED
+	logger -t uhttpd-watchdog "no answer within ${i}s (uhttpd CPU ${busy} ticks); checking again in a minute"
+	exit 0
+fi
+logger -t uhttpd-watchdog -p daemon.warn "uhttpd not answering (CPU ${busy} ticks in ${i}s); restarting it"
+rm -f $FAILED
+kill -9 "$pid" 2>/dev/null
+sleep 1
+/etc/init.d/uhttpd restart

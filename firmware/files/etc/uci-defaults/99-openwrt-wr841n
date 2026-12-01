@@ -43,4 +43,9 @@ if [ "$(uci -q get network.lan.ipaddr)" = "192.168.1.1" ]; then
 	uci set network.lan.dns='1.1.1.1 1.0.0.1'
 	uci commit network
 fi
+
+# cron runs the uhttpd watchdog every minute (/etc/crontabs/root); at crond's
+# default log level each run adds a line to the small in-RAM system log.
+# Level 9 logs only errors.
+uci -q set system.@system[0].cronloglevel=9 && uci commit system
 exit 0

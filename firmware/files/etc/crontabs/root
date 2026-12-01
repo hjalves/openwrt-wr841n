@@ -1,0 +1,2 @@
+# Restart uhttpd if it hangs (see /usr/sbin/uhttpd-watchdog)
+* * * * * /usr/sbin/uhttpd-watchdog

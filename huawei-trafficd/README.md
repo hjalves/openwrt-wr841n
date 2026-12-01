@@ -74,7 +74,7 @@ The Huawei's own clock is not set (it reports 1970), so all timestamps come from
 | `status` | none | per tier: interval, capacity, sample count, oldest/newest time, state file; plus last error, consecutive failures, whether `signal` collection is on, the last `signal_error`, `latency` (enabled, interval, targets), `powerline` (enabled, interface, coordinator, station, time and values of the last reading, error) if configured, and `public_ip` (enabled, `every`, current `address` and `since`, `last_check`, `last_ok`, number of `changes` logged, `log` file, `error`) |
 | `ip_history` | none | `{"changes": [{"time": t, "address": "a.b.c.d"}, ...]}`, oldest first: each public address with the time it was first seen |
 
-`from` and `to` are Unix timestamps (inclusive). A **negative** value is relative to now, so `{"from": -3600}` means the last hour. Samples are returned oldest first. `limit` defaults to 1000 and is capped at 4000 to keep replies under ubus's 1 MiB message limit. A page also ends at about 42 KB of JSON (around 100 samples), whatever the limit: uhttpd 15.05 holds at most 64 KiB of a `/ubus` reply in its write buffers and silently drops the rest, so a longer reply never completes over HTTP. Until 2026-12-01 this made the dashboard and `query.py` hang on any range with more than about 150 samples. If `truncated` is true, ask again with `from` set to the last returned `time + 1`.
+`from` and `to` are Unix timestamps (inclusive). A **negative** value is relative to now, so `{"from": -3600}` means the last hour. Samples are returned oldest first. `limit` defaults to 1000 and is capped at 4000 to keep replies under ubus's 1 MiB message limit. A page also ends at about 42 KB of JSON (around 100 samples), whatever the limit. The router's uhttpd (2015) can stall long `/ubus` replies under load: in a test on 2026-12-01, with several 505 KB replies in flight, some stopped at 29–58 KB and hung, and free RAM fell from 6.5 to 2 MB. Small pages need much less memory in uhttpd. See also the uhttpd watchdog in the [firmware README](../firmware/README.md). If `truncated` is true, ask again with `from` set to the last returned `time + 1`.
 
 `tier` selects the history:
 
@@ -150,7 +150,7 @@ The table and CSV include the signal and connection fields. `--events` prints th
 - **Empty periods:** periods before the history starts, or with no samples yet, show no bar, as opposed to a zero bar.
 - **Refresh and theme:** preset ranges refresh every minute. Light and dark mode follow the device setting.
 
-Long ranges read the hourly tier when it reaches back far enough, in pages the daemon keeps under 64 KiB (about 100 samples, see `query` above). `--events` also lists public IP changes.
+Long ranges read the hourly tier when it reaches back far enough, in pages of about 100 samples (see `query` above). `--events` also lists public IP changes.
 
 ## Configuration
 
@@ -274,7 +274,7 @@ rm -r /srv/huawei-trafficd   # hourly history on flash
 - **First check** on the router, 10 s after start: `87.196.72.207`, the same as OpenDNS, Cloudflare and ipify gave from the workstation. Logged, and reported by `status` and `ip_history`, also anonymously over HTTP.
 - **Fallback:** with OpenDNS blocked on the router (`route add -host 208.67.222.222 reject`, removed afterwards), Cloudflare answered 3 s after the check.
 - **Change:** with a made-up previous address in the log, the next start logged `public IP changed: 203.0.113.5 -> 87.196.72.207` and appended the new line; restarts with an unchanged address added nothing. The real log was restored afterwards.
-- **Dashboard and `query.py`:** found while testing: every `query` reply over about 64 KiB stalled in uhttpd, so the dashboard never finished loading its ranges and `query.py --events` timed out. With the reply size cap, the dashboard loaded the default range in 1.1 s, and 30 days or a year in about 3.3 s, with the IP entry in the connection log; `query.py --from 7d --events` took 3.2 s.
+- **Dashboard and `query.py`:** with the smaller pages, the dashboard loaded the default range in 1.1 s, and 30 days or a year in about 3.3 s, with the IP entry in the connection log; `query.py --from 7d --events` took 3.2 s. (A failure first blamed on uhttpd that day turned out to be the test VM's own network; the real uhttpd problem, stalls under load, is described under `query`.)
 
 ## Verification performed (2026-11-15)
 

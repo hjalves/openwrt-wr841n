@@ -111,8 +111,10 @@ Each accepted upload can also be **repeated, unchanged, to other servers** (`for
 | Method | Arguments | Returns |
 |---|---|---|
 | `latest` | none | the newest upload |
-| `query` | `from`, `to` (Unix time; negative = seconds before now), `limit` (default 1000, at most 4000), `tier` (`auto`, `fine` or `coarse`) | samples, oldest first. `auto` gives hourly summaries before the fine tier begins, then every upload. `truncated: true` means more remain: continue from the last time + 1 |
+| `query` | `from`, `to` (Unix time; negative = seconds before now), `limit` (default 1000, at most 4000), `tier` (`auto`, `fine` or `coarse`) | samples, oldest first. `auto` gives hourly summaries before the fine tier begins, then every upload. `truncated: true` means more remain: continue from the last time + 1. A page also ends at about 42 KB of JSON (about 150 samples), whatever the limit (see below) |
 | `status` | none | port, station address, whether the passkey is checked, station model and type, both tiers' sizes and time spans, accepted and rejected uploads, last error, the units below, the forwarding targets' counters, and the flash history's state |
+
+**Why the small pages (since 2026-12-01):** the router's uhttpd (2015) can stall long `/ubus` replies under load. In a test with several 505 KB replies (2000 uploads each, what the page used to ask for) in flight, some stopped at 29–58 KB and hung, the router's free RAM fell from 6.5 to 2 MB, and once uhttpd itself hung at 100% CPU. That's likely why the weather page sometimes showed no data and stayed stuck. With 42 KB pages, uhttpd needs far less memory; the page fetches the rest page by page (a year takes about 40 requests, about 3 s). The firmware README describes the uhttpd watchdog that restarts uhttpd if it hangs anyway.
 
 Sample fields, as scaled integers, since this ubus has no floating point:
 - **Temperature, 0.1 °C:** `temp`, `temp_min`, `temp_max`, `temp_in`.

@@ -49,7 +49,7 @@ This is done by `admin-apply`, not by rpcd. Two problems with rpcd 2015 on this 
 Other workarounds in the helper, all found while testing:
 - **Timer and background jobs are started with `start-stop-daemon -b`.** rpcd waits for a command's output pipe to close and kills it after 3 seconds. A plain `&` background job sometimes kept the pipe open.
 - **Service start, stop and restart, and the reboot, also run detached (`admin-apply bg`).** A network restart can take longer than rpcd's 3-second limit, and rpcd would kill it halfway.
-- **Backup and restore run through the helper (`admin-apply backup|restore`).** rpcd starts commands with stdin closed, and `sysupgrade --create-backup` then writes an empty archive. `cgi-io`'s own backup download (`cgi-backup`) is also broken in this version: it never ends its chunked reply, so Chromium rejects it. The page instead has the router create the backup, reads it as base64 with `file read`, and deletes it.
+- **Backup and restore run through the helper (`admin-apply backup|restore`).** rpcd starts commands with stdin closed, and `sysupgrade --create-backup` then writes an empty archive. `cgi-io`'s own backup download (`cgi-backup`) is also broken in this version: it never ends its chunked reply, so Chromium rejects it. The page instead has the router create the backup, reads it as base64 with `file read` (in 40 KB slices like any download, see Files below), and deletes it.
 
 ## Time zones without a table
 
@@ -76,7 +76,7 @@ The router's current `WET0WEST,M3.5.0/1,M10.5.0` (Lisbon) is reproduced exactly.
 ## Files tab: how it reads
 
 - **Listing:** one `ls -lAe -- <folder>` through `file.exec` (rpcd's `file.list` gives only names and types). The arguments are passed as a list, never through a shell, so odd file names can't inject anything. For the badges, two more plain listings: `/overlay/upper/<folder>` and `/rom/<folder>`.
-- **Reading:** `file.read` with `base64`, because without it binary data stops at the first zero byte. rpcd refuses files of 256 KiB (262,144 bytes) or more, so larger downloads go in 192 KiB slices: `dd` copies one slice to `/tmp/.admin-download`, the page reads it and deletes it. cgi-io's own download isn't used: it truncates replies in 15.05 (see the backup download).
+- **Reading:** `file.read` with `base64`, because without it binary data stops at the first zero byte. Files up to 40 KB are read in one call; larger ones in 40 KB slices: `dd` copies one slice to `/tmp/.admin-download`, the page reads it and deletes it. Until 2026-12-01 single reads went up to rpcd's own limit (it refuses 256 KiB and more) and slices were 192 KiB; but the router's uhttpd can stall long `/ubus` replies under load and holds each reply several times in RAM, so replies are now kept under about 55 KB (40 KB plus base64). A 120 KB download takes about 0.4 s, the 360 KB C library 1.2 s. cgi-io's own download isn't used: it truncates replies in 15.05 (see the backup download).
 - **Not read:** anything that isn't a regular file, and nothing under `/proc`, `/sys` or `/dev`. Those are listed but not opened, since some of them block forever.
 - **What a session can see:** everything root can, as before. The logged-in session could already run any command, so the tab adds no access.
 

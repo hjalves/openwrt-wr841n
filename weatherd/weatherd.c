@@ -50,6 +50,12 @@
 #define MIN_VALID_TIME    1577836800u /* 2020-01-01: clock not set before this */
 #define QUERY_DEFAULT_MAX 1000
 #define QUERY_HARD_MAX    4000        /* keeps replies well under ubus' 1 MiB */
+/* uhttpd 15.05 can stall long /ubus replies under load: with several 505 KB
+ * replies in flight, some stopped at 29-58 KB and hung, and the router's free
+ * RAM fell from 6.5 to 2 MB (uhttpd holds each reply several times over).
+ * Small pages need far less memory there. Stop a page at 56 KB of blob, about
+ * 42 KB of JSON; clients continue with from = last time + 1. */
+#define QUERY_MAX_BYTES   56000
 #define STATE_MAGIC       0x57544852u /* "WTHR" */
 #define STATE_VERSION     1u
 #define REQ_MAX           4096        /* an upload is about 600 bytes */
@@ -1562,7 +1568,7 @@ static void query_ring(struct query_ctx *q, const struct ring *r, int64_t before
 
 		if (s->time < q->from || s->time > q->to || s->time >= before)
 			continue;
-		if (q->n == q->limit) {
+		if (q->n == q->limit || blob_len(b.head) >= QUERY_MAX_BYTES) {
 			q->truncated = true;  /* oldest first; continue with from=last.time+1 */
 			break;
 		}

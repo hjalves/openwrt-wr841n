@@ -58,10 +58,11 @@
 #define MIN_VALID_TIME    1577836800u /* 2020-01-01: clock not set before this */
 #define QUERY_DEFAULT_MAX 1000
 #define QUERY_HARD_MAX    4000        /* keeps replies well under ubus' 1 MiB */
-/* uhttpd 15.05 buffers at most 64 KiB of a /ubus reply (libubox's default
- * ustream write buffers, 256 x 256 bytes) and silently drops the rest, so a
- * longer reply never completes over HTTP. Stop a page at 56 KB of blob,
- * which is about 42 KB of JSON; clients continue with from = last time + 1. */
+/* uhttpd 15.05 can stall long /ubus replies under load: with several 505 KB
+ * replies in flight, some stopped at 29-58 KB and hung, and the router's free
+ * RAM fell from 6.5 to 2 MB (uhttpd holds each reply several times over).
+ * Small pages need far less memory there. Stop a page at 56 KB of blob, about
+ * 42 KB of JSON; clients continue with from = last time + 1. */
 #define QUERY_MAX_BYTES   56000
 #define STATE_MAGIC       0x48545246u /* "HTRF" */
 #define STATE_VERSION     6u          /* v6: 80-byte samples with powerline rate; v1-v5 still load */
