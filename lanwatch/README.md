@@ -4,7 +4,7 @@ A small "Fing"-like service for the OpenWrt access point. It lists every device 
 
 | | |
 |---|---|
-| Daemon | `lanwatch`, 36 KiB stripped (36,692 bytes; the Huawei lease reader added about 6.6 KB of code) |
+| Daemon | `lanwatch`, 36 KiB stripped (36,708 bytes; the Huawei lease reader added about 6.6 KB of code) |
 | Links to | only libraries already on the router: `libubus`, `libubox`, `libiwinfo`, `libgcc_s`, uClibc |
 | Vendor table | `/usr/share/lanwatch/oui.bin`, 29 KB |
 | Page | `/www/devices.html`, about 12 KB |
@@ -96,6 +96,8 @@ The device list (first and last seen, names, details) is kept in RAM and saved t
 
 It's a few KB (140 bytes per device), rewritten whole and atomically, so flash wear is negligible. Keeping it on flash means a reboot doesn't make every device look new. Set `state_file` to `''` to keep it in RAM only.
 
+**Forgetting old devices (since 2026-12-01):** at every sweep, devices not seen for `expire_days` (default **30**) are dropped from the list. Devices with a **private (random) MAC address** go after `expire_private_days` (default **7**): phones and computers pick a new random address per network or from time to time, so an old one rarely comes back, and its entry would just linger as a duplicate. 0 turns either off. The router's own entry is never dropped. Nothing is dropped while the clock looks unset (before 2020), or for a device "seen" later than the current time, which can happen just after a reboot, before NTP. Each one is logged (`forgetting <MAC> (<name>), not seen for N days`), `status` reports `forgotten` since start, and the shorter list is saved at the next sweep. The first run on the router forgot six private-MAC entries 7–14 days old: two named "iPhone" and "Mac", an old "claude-sandbox", "Galaxy-S21-5G", and two without names.
+
 The table holds up to **256 devices**. When full, the device seen longest ago is replaced, never the router's own entry. A flood of fake MAC addresses from a hostile machine on the LAN can push real devices out; they come back at the next sweep.
 
 ## ubus
@@ -128,12 +130,14 @@ curl -s http://192.168.0.254/ubus -H 'Content-Type: application/json' \
 | `wifi` | `wlan0` | this AP's Wi-Fi interface, for client signal (`''` = none) |
 | `sweep` | `300` | seconds between ARP sweeps (60 or more) |
 | `state_file` | `/srv/lanwatch/devices.dat` | `''` = RAM only |
+| `expire_days` | `30` | forget devices not seen for this many days (`0` = never) |
+| `expire_private_days` | `7` | the same for private (random) MAC addresses |
 
 ## Limitations
 
 - **Sleeping phones:** they answer ARP only now and then, so they may show without an IP or as offline until they wake.
-- **Private MAC addresses:** a phone that resets its private address appears as a new device. Fing has the same problem.
-- **Unnamed devices:** a device that never says its name (many IoT devices) stays "Unknown". The Huawei's DHCP list has every name, but needs its admin login, which this deliberately doesn't use.
+- **Private MAC addresses:** a phone that resets its private address appears as a new device. Fing has the same problem. The old entry is forgotten after `expire_private_days`.
+- **Unnamed devices:** a device that never says its name (many IoT devices) stays "Unknown". Names from the Huawei's DHCP list help, but only when the device sent one.
 - **Shared MACs:** devices that share a MAC address are merged into one entry; the IP shows whichever was seen last. This VM is an example: Wi-Fi bridging gives it its host Mac's MAC.
 - **Silent devices:** a device that never sends anything (no ARP, no broadcast, no DHCP) can't be seen at all.
 - **IPv4 only.** No port scanning.

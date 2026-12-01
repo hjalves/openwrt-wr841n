@@ -98,6 +98,9 @@ static const char *cfg_wifi = "wlan0";
 static const char *cfg_state;               /* NULL = no persistence */
 static const char *cfg_oui = "/usr/share/lanwatch/oui.bin";
 static unsigned cfg_sweep = 300;            /* seconds */
+static unsigned cfg_expire = 30;            /* days unseen before a device is forgotten; 0 = never */
+static unsigned cfg_expire_private = 7;     /* ... for private (random) MACs, which rarely return */
+static unsigned forgotten;                  /* devices forgotten since start */
 static const char *cfg_socket;
 
 /* ---- state ---- */
@@ -1736,11 +1739,43 @@ static void self_update(void)
 	dev_set_info(d, "this router (lanwatch)", I_SELF);
 }
 
+/* Forget devices not seen for a while (never this router's own entry).
+ * Private MACs (locally administered bit) expire sooner: phones pick a new
+ * random address per network or now and then, leaving the old entry behind. */
+static void expire_devices(uint32_t now)
+{
+	unsigned i = 0, n = 0;
+
+	if (now < 1577836800u)   /* clock not set yet (before 2020): ages would be nonsense */
+		return;
+	while (i < ndev) {
+		const struct dev *d = &devs[i];
+		unsigned days = (d->mac[0] & 2) ? cfg_expire_private : cfg_expire;
+
+		/* last_seen > now: the clock is behind (e.g. just after boot, before NTP) */
+		if (!(d->via & V_SELF) && days && d->last_seen <= now && now - d->last_seen > days * 86400u) {
+			syslog(LOG_INFO, "forgetting %02x:%02x:%02x:%02x:%02x:%02x (%s), not seen for %u days",
+			       d->mac[0], d->mac[1], d->mac[2], d->mac[3], d->mac[4], d->mac[5],
+			       d->name[0] ? d->name : "no name", (now - d->last_seen) / 86400);
+			devs[i] = devs[--ndev];   /* order doesn't matter: the page sorts */
+			n++;
+			continue;
+		}
+		i++;
+	}
+	if (n) {
+		forgotten += n;
+		dirty = true;
+		unsaved_new++;   /* save soon, so a reboot doesn't bring them back */
+	}
+}
+
 static void sweep_cb(struct uloop_timeout *t)
 {
 	uint32_t net, bcast, now = now_s();
 
 	uloop_timeout_set(t, cfg_sweep * 1000);
+	expire_devices(now);
 	if (!if_info()) {
 		syslog(LOG_WARNING, "%s has no IPv4 address yet", cfg_if);
 		return;
@@ -1845,6 +1880,9 @@ static int m_status(struct ubus_context *ctx, struct ubus_object *obj,
 	blobmsg_add_u32(&b, "online", online);
 	blobmsg_add_u32(&b, "new", fresh);
 	blobmsg_add_u32(&b, "sweep_interval", cfg_sweep);
+	blobmsg_add_u32(&b, "expire_days", cfg_expire);
+	blobmsg_add_u32(&b, "expire_private_days", cfg_expire_private);
+	blobmsg_add_u32(&b, "forgotten", forgotten);
 	blobmsg_add_u32(&b, "sweeps", sweeps);
 	blobmsg_add_u32(&b, "last_sweep", sweep_last);
 	blobmsg_add_u32(&b, "frames_seen", frames_seen);
@@ -1906,6 +1944,8 @@ static void usage(const char *prog)
 		"  -f file      keep the device list in file (written on new devices, daily, on stop)\n"
 		"  -o file      vendor table (default /usr/share/lanwatch/oui.bin)\n"
 		"  -t seconds   ARP sweep interval (default 300, minimum 60)\n"
+		"  -x days      forget devices not seen for this long (default 30, 0 = never)\n"
+		"  -y days      the same for private (random) MAC addresses (default 7)\n"
 		"  -H address   also read the Huawei's DHCP lease names (IPv4 address; admin\n"
 		"               password in the environment variable LANWATCH_HUAWEI_PASSWORD)\n"
 		"  -U user      Huawei admin user (default admin)\n"
@@ -1919,7 +1959,7 @@ int main(int argc, char **argv)
 	int opt;
 	struct sockaddr_in any;
 
-	while ((opt = getopt(argc, argv, "i:w:f:o:t:s:H:U:E:h")) != -1) {
+	while ((opt = getopt(argc, argv, "i:w:f:o:t:s:H:U:E:x:y:h")) != -1) {
 		switch (opt) {
 		case 'i': cfg_if = optarg; break;
 		case 'w': cfg_wifi = optarg; break;
@@ -1931,6 +1971,8 @@ int main(int argc, char **argv)
 				usage(argv[0]);
 			break;
 		case 's': cfg_socket = optarg; break;
+		case 'x': cfg_expire = (unsigned)strtoul(optarg, NULL, 10); break;
+		case 'y': cfg_expire_private = (unsigned)strtoul(optarg, NULL, 10); break;
 		case 'H': cfg_hw_host = *optarg ? optarg : NULL; break;
 		case 'U': cfg_hw_user = optarg; break;
 		case 'E':
