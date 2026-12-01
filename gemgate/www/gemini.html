@@ -51,6 +51,21 @@ form.input label{font-weight:600}
 form.input input{font:inherit;color:var(--text);background:var(--page);border:1px solid var(--border);border-radius:8px;padding:8px 10px}
 .btns{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
 .note{color:var(--muted);font-size:12px;margin:10px 0 0}
+.status .who{color:var(--good)}
+button.link{background:none;border:0;padding:0;color:var(--accent);font-size:inherit}
+button.link:hover{background:none;text-decoration:underline}
+button.small{font-size:12px;padding:2px 8px}
+.ids h2{margin-top:0}
+.ids h3{margin:18px 0 6px;font-size:15px}
+.id{border-top:1px solid var(--border);padding:10px 0}
+.id .name{font-weight:600}
+.id ul{list-style:none;margin:6px 0 0;padding:0}
+.id li{display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:13px;color:var(--text2);margin:3px 0}
+.id li code{font:12px ui-monospace,Menlo,Consolas,monospace;overflow-wrap:anywhere}
+form.idnew{display:flex;flex-direction:column;gap:8px;max-width:520px;margin-top:6px}
+form.idnew input[type=text]{font:inherit;color:var(--text);background:var(--page);border:1px solid var(--border);border-radius:8px;padding:7px 10px}
+form.idnew label{font-size:14px}
+.ids .msg{color:var(--bad);font-size:13px;margin:6px 0 0}
 </style>
 </head>
 <body>
@@ -62,6 +77,7 @@ form.input input{font:inherit;color:var(--text);background:var(--page);border:1p
   <input id="addr" type="text" inputmode="url" autocomplete="off" spellcheck="false" aria-label="Gemini address" placeholder="gemini://…">
   <button class="primary" type="submit">Go</button>
   <button type="button" id="home" title="Home: gemini.hjalves.dev">Home</button>
+  <button type="button" id="idbtn" title="Client certificates">Identities</button>
 </form>
 <p class="status" id="status" role="status"></p>
 <article id="page"></article>
@@ -70,7 +86,7 @@ form.input input{font:inherit;color:var(--text);background:var(--page);border:1p
 "use strict";
 const GATEWAY = "/cgi-bin/gemini", HOME = "gemini://gemini.hjalves.dev/", MAX_REDIRECTS = 5;
 const $ = id => document.getElementById(id);
-let seq = 0, blobUrl = null;
+let seq = 0, blobUrl = null, current = null;
 
 function el(tag, props, ...kids) {
   const e = document.createElement(tag);
@@ -164,6 +180,7 @@ function showError(title, message, extra) {
 
 async function go(url, opts = {}) {
   const my = ++seq, started = performance.now();
+  current = url;
   $("addr").value = url;
   $("page").classList.add("loading");
   setStatus([el("b", {text: "Loading…"}), " " + url]);
@@ -198,6 +215,8 @@ async function go(url, opts = {}) {
   if (certStatus === "new") parts.push(" · ", el("span", {class: "new", text: "certificate stored (first visit)"}));
   if (certStatus === "replaced") parts.push(" · ", el("span", {class: "new", text: "certificate replaced"}));
   if (opts.redirectedFrom) parts.push(" · redirected from " + opts.redirectedFrom);
+  const who = h("X-Gemini-Identity");
+  if (who) parts.push(" · as ", el("span", {class: "who", text: who}));
   setStatus(parts);
 
   if (status >= 10 && status < 20) return showInput(url, meta, status === 11);
@@ -210,9 +229,113 @@ async function go(url, opts = {}) {
     return go(target, {redirects: (opts.redirects || 0) + 1, redirectedFrom: opts.redirectedFrom || url});
   }
   if (status >= 20 && status < 30) return showBody(res, url, meta);
-  const kind = status >= 60 ? "Client certificate required" : status >= 50 ? "Permanent failure" : status >= 40 ? "Temporary failure" : "Unexpected answer";
-  showError(`${kind} (${status})`, meta || "The server gave no explanation." +
-    (status >= 60 ? " This page needs a client certificate, which the gateway doesn't support." : ""));
+  if (status >= 60) {
+    const title = status === 61 ? "Identity not authorised" : status === 62 ? "Identity not accepted" : "Identity required";
+    showError(`${title} (${status})`, meta || "The server gave no explanation.", identityPanel(url, who));
+    return;
+  }
+  const kind = status >= 50 ? "Permanent failure" : status >= 40 ? "Temporary failure" : "Unexpected answer";
+  showError(`${kind} (${status})`, meta || "The server gave no explanation.");
+}
+
+// ---- identities (client certificates, kept on the router) ----
+async function idApi(params, post) {
+  const res = await fetch(GATEWAY + "?" + new URLSearchParams(params), {method: post ? "POST" : "GET", cache: "no-store"});
+  if (!res.ok) throw new Error((await res.text()).trim() || res.statusText);
+  return res.json();
+}
+// Scopes as the gateway writes them: host:port/path
+function scopeOf(url) {
+  const u = new URL(url);
+  return `${u.hostname}:${u.port || 1965}${u.pathname || "/"}`;
+}
+const showScope = s => "gemini://" + s.replace(/^([^/]*):1965\//, "$1/");
+function siteOf(url) { const u = new URL(url); return `gemini://${u.host}/`; }
+function dirOf(url) { const u = new URL(url); return `gemini://${u.host}${(u.pathname || "/").replace(/[^/]*$/, "")}`; }
+
+// Create / pick an identity for url; shown on 6x answers and in the Identities view.
+function identityPanel(url, inUse) {
+  const box = el("div", {class: "ids"}), msg = el("p", {class: "msg"});
+  const scopeSel = el("div", {});
+  const opts = [[siteOf(url), "the whole site"]];
+  if (dirOf(url) !== siteOf(url)) opts.push([dirOf(url), "this part of the site"]);
+  opts.forEach(([v, label], i) => {
+    const r = el("input", {type: "radio", name: "idscope", value: v, id: "idscope" + i});
+    if (!i) r.checked = true;
+    scopeSel.append(el("label", {for: "idscope" + i}, r, ` For ${label}: `, el("code", {text: v})), el("br"));
+  });
+  const scope = () => box.querySelector("input[name=idscope]:checked").value;
+  const run = async (params, post) => {
+    msg.textContent = "";
+    try { await idApi(params, post); go(url); } catch (e) { msg.textContent = e.message; }
+  };
+  const name = el("input", {type: "text", value: new URL(url).hostname.split(".").filter(p => p !== "www")[0] || "me", maxlength: "32", "aria-label": "Identity name"});
+  const form = el("form", {class: "idnew"}, el("label", {text: "New identity name (sent to the site as the certificate's name):"}), name,
+                  scopeSel, el("div", {class: "btns"}, el("button", {class: "primary", type: "submit", text: "Create and use"})));
+  form.onsubmit = e => { e.preventDefault(); run({action: "new", name: name.value.trim(), scope: scope()}, true); };
+  if (inUse) box.append(el("p", {class: "hint", text: `The gateway sent the identity ${inUse}. `},
+    el("button", {class: "link", type: "button", text: "Stop using it here"})));
+  box.append(form);
+  if (inUse) box.querySelector("button.link").onclick = () => run({action: "unbind", scope: "gemini://" + longestScope(url)}, true);
+  idApi({action: "identities"}).then(r => {
+    lastIds = r.identities;
+    const others = r.identities.filter(i => i.name !== inUse);
+    if (!others.length) return;
+    const sel = el("select", {"aria-label": "Existing identity"}, ...others.map(i => el("option", {value: i.name, text: i.name})));
+    const use = el("button", {type: "button", text: "Use"});
+    use.onclick = () => run({action: "bind", name: sel.value, scope: scope()}, true);
+    form.after(el("div", {class: "btns"}, el("span", {text: "Or an existing one: "}), sel, use));
+  }).catch(() => {});
+  box.append(msg);
+  return box;
+}
+let lastIds = [];
+// The bound scope the gateway would use for url (longest prefix), for "stop using it".
+function longestScope(url) {
+  const sc = scopeOf(url);
+  let best = "";
+  for (const i of lastIds) for (const s of i.scopes) if (sc.startsWith(s) && s.length > best.length) best = s;
+  return best || scopeOf(siteOf(url));
+}
+
+async function showIdentities() {
+  const page = $("page"), box = el("div", {class: "ids"});
+  page.className = "";
+  page.replaceChildren(box);
+  document.title = "Identities · Gemini";
+  setStatus([el("b", {text: "Identities"})]);
+  let r;
+  try { r = await idApi({action: "identities"}); } catch (e) { return showError("Can't list identities", e.message); }
+  lastIds = r.identities;
+  box.append(el("h2", {text: "Identities"}),
+    el("p", {class: "hint", text: "Client certificates that sites use to recognise you (to log in, post, keep settings). They're kept on the device and used by any device on this network that browses through it. A site recognises an identity by its fingerprint: deleting one can't be undone."}));
+  if (!r.identities.length) box.append(el("p", {class: "note", text: "No identities yet. When a site asks for one, you can create it there."}));
+  for (const i of r.identities) {
+    const del = el("button", {class: "small", type: "button", text: "Delete"});
+    del.onclick = async () => {
+      if (!confirm(`Delete the identity ${i.name}? Sites that know it won't recognise you any more.`)) return;
+      try { await idApi({action: "delete", name: i.name}, true); } catch (e) { alert(e.message); }
+      showIdentities();
+    };
+    const list = el("ul", {}, ...i.scopes.map(s => {
+      const rm = el("button", {class: "small", type: "button", text: "Remove"});
+      rm.onclick = async () => { try { await idApi({action: "unbind", scope: "gemini://" + s}, true); } catch (e) { alert(e.message); } showIdentities(); };
+      return el("li", {}, "Used for ", el("code", {text: showScope(s)}), rm);
+    }));
+    if (!i.scopes.length) list.append(el("li", {text: "Not used for any address."}));
+    if (current && !i.scopes.includes(scopeOf(siteOf(current)))) {
+      const add = el("button", {class: "small", type: "button", text: "Use for " + siteOf(current)});
+      add.onclick = async () => { try { await idApi({action: "bind", name: i.name, scope: siteOf(current)}, true); } catch (e) { alert(e.message); } showIdentities(); };
+      list.append(el("li", {}, add));
+    }
+    box.append(el("div", {class: "id"}, el("span", {class: "name", text: i.name}), " ",
+      el("span", {class: "fp", text: i.fingerprint.slice(0, 16) + "… · created " + new Date(i.created * 1000).toLocaleDateString()}), " ", del, list));
+  }
+  if (current) {
+    const back = el("button", {type: "button", text: "Back"});
+    back.onclick = () => go(current);
+    box.append(el("div", {class: "btns"}, back));
+  }
 }
 
 async function showBody(res, url, meta) {
@@ -271,6 +394,8 @@ $("bar").onsubmit = e => {
   if (location.hash === "#" + encodeURIComponent(u)) go(u); else location.hash = encodeURIComponent(u);
 };
 $("home").onclick = () => { location.hash = encodeURIComponent(HOME); };
+$("idbtn").onclick = showIdentities;
+idApi({action: "identities"}).then(r => { lastIds = r.identities; }).catch(() => {});
 addEventListener("hashchange", route);
 route();
 </script>

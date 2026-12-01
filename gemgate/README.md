@@ -8,14 +8,14 @@ GET http://192.168.0.254/cgi-bin/gemini?url=<percent-encoded gemini:// URL>[&tru
 
 | | |
 |---|---|
-| Program | `gemgate`, 107 KB stripped, BearSSL linked statically; needs nothing beyond uClibc |
+| Program | `gemgate`, 118 KB stripped (120,564 bytes), BearSSL linked statically; needs nothing beyond uClibc |
 | Speed | 0.5–1.3 s per page over the LTE link (TCP and TLS handshake included); certificates already known: about 0.5 s |
-| Flash | the program, plus `/srv/gemgate/known_hosts`, about 90 bytes per host |
+| Flash | the program, plus `/srv/gemgate/known_hosts`, about 90 bytes per host, and about 300 bytes per identity |
 | Installed | 2026-11-21 in the writable area, with the test page `/gemini.html`; both in `firmware/build.sh` from the next build on |
 
 ## Test page: `/gemini.html`
 
-**http://192.168.0.254/gemini.html** is a small Gemini browser using the gateway, for testing it from any browser on the LAN. It isn't linked from the landing page.
+**http://192.168.0.254/gemini.html** is a small Gemini browser using the gateway, for testing it from any browser on the LAN. The landing page links to it.
 - **Navigation:** an address bar (a bare host name like `geminiprotocol.net` works), Go, and Home (`gemini://gemini.hjalves.dev/`). The address is kept in the page's `#` part, so Back, Forward, reload and bookmarks work.
 - **Rendering:** gemtext with headings, links, lists, quotes and preformatted blocks. All remote text is inserted as text, never as HTML.
   - **Gemini links** stay in the page; **http(s) links** open in a new tab; other schemes are shown but not followed.
@@ -25,7 +25,8 @@ GET http://192.168.0.254/cgi-bin/gemini?url=<percent-encoded gemini:// URL>[&tru
   - **3x:** followed automatically, at most 5 times, and noted in the status line.
   - **4x–6x:** an error page with the server's message.
 - **Gateway errors:** explained. A changed certificate shows both fingerprints and a **Trust the new certificate** button, which repeats the request with `trust=`.
-- **Status line:** the Gemini status and meta, the time taken, and "certificate stored (first visit)" or "certificate replaced" when that happens.
+- **Status line:** the Gemini status and meta, the time taken, and "certificate stored (first visit)" or "certificate replaced" when that happens; "as <name>" when an identity was sent.
+- **Identities:** on a `60`–`62` answer, a form to create a new identity (a name, and either the whole site or the current part of it) or use an existing one; the page is then reloaded with it. The **Identities** button lists them, with fingerprint, creation date and the addresses each is used for, and can remove a binding, bind one to the current site, or delete an identity (after a confirmation).
 
 ## What it answers
 
@@ -37,6 +38,7 @@ GET http://192.168.0.254/cgi-bin/gemini?url=<percent-encoded gemini:// URL>[&tru
 | `X-Gemini-Meta` | the meta line, percent-encoded like `encodeURIComponent` (it may be UTF-8: input prompts, error messages); decode with `decodeURIComponent` |
 | `X-Gemini-Cert` | SHA-256 fingerprint of the server's certificate |
 | `X-Gemini-Cert-Status` | `new` (first visit, now stored), `known`, or `replaced` (see below) |
+| `X-Gemini-Identity` | the name of the client certificate sent, if one was (see "Client certificates") |
 | `Content-Type` | for `2x`: the meta (`text/gemini` if empty); otherwise `text/plain` with an empty body |
 
 For `2x` answers the body follows, **streamed through unbuffered**: any size, without using the router's RAM. Images and other files can be shown or downloaded directly from the gateway URL. Status `10`/`11` (input), `3x` (redirects) and `4x`–`6x` (failures) are passed on for the client to handle. The gateway doesn't follow redirects itself.
@@ -64,6 +66,26 @@ Gemini sites mostly use self-signed certificates, so, like most Gemini clients, 
 
 To forget a host, delete its line from `known_hosts`. Future firmware upgrades that keep settings keep `/srv/gemgate/` (listed in the image's `keep.d`).
 
+## Client certificates (identities)
+
+Gemini sites recognise users by a client certificate instead of a password: to log in, post or keep settings. The gateway keeps these **identities** on the router and sends one whenever the requested address is under an address it's bound to.
+
+- **An identity** is a P-256 key and a self-signed certificate with `CN=<name>`, valid from the day before creation until 9999, made by gemgate itself (BearSSL has no certificate writer, so the DER is built by hand; `openssl verify` accepts it). Stored as `/srv/gemgate/identities/<name>.key` (the 32-byte private key, readable by root only) and `<name>.crt` (the DER certificate). Names are 1–32 letters, digits, `-`, `_` or `.`.
+- **Bindings** are lines `host:port/path-prefix name` in `/srv/gemgate/identities/bindings`. A request uses the identity of the longest prefix that matches its `host:port/path` (the query isn't compared). The usual choice is the whole site (`host:1965/`).
+- **Management,** through the same CGI. The answers are JSON, and don't carry `Access-Control-Allow-Origin`, so other web sites can't read the list.
+
+  | Request | |
+  |---|---|
+  | `GET ?action=identities` | `{"identities":[{"name","fingerprint","created","scopes":[…]}]}` |
+  | `POST ?action=new&name=N[&scope=URL]` | makes an identity, and binds it to `URL` if given; `409` if the name exists |
+  | `POST ?action=bind&name=N&scope=URL` | binds (or rebinds) the address to an identity |
+  | `POST ?action=unbind&scope=URL` | removes the binding for that exact address |
+  | `POST ?action=delete&name=N` | deletes the identity and its bindings |
+
+  Creating and deleting are recorded in the system log.
+- **No login,** as for the rest of the gateway: any LAN device can use and change the identities. There's no protection against cross-site requests either: a web page open in a LAN browser could make it load a gateway URL, and the identity bound to that address would be sent. Acceptable while Gemini is just for fun; checking `Referer` (uhttpd doesn't pass `Origin` to CGI programs) or requiring a token would close it.
+- **Back them up:** a site knows an identity only by its certificate's fingerprint, so a lost key means a lost account. Settings-keeping firmware upgrades keep `/srv/gemgate/`, but a factory reset erases it. To back up, copy `/srv/gemgate/identities/`.
+
 ## Protocol details
 
 - **TLS 1.2 only,** with SNI. Gemini requires 1.2 or later, and BearSSL has no TLS 1.3. On 2026-11-21 all servers tried accepted 1.2: `gemini.hjalves.dev`, `geminiprotocol.net`, `kennedy.gemi.dev`, `gemi.dev`, `station.martinrue.com`, `bbs.geminispace.org`, with ECDSA and RSA (4096-bit) keys. A server that insists on 1.3 fails with `tls`, and the message says why.
@@ -75,7 +97,7 @@ To forget a host, delete its line from `known_hosts`. Future firmware upgrades t
 - **Only `gemini://`,** so it can't be used as a general web proxy.
 - **No access to the LAN:** hosts that resolve to loopback, private (`10/8`, `172.16/12`, `192.168/16`), link-local, CGNAT (`100.64/10`), multicast or reserved addresses are refused, so it can't be used to reach devices on this network. (For local testing on a development machine, `GEMGATE_ALLOW_PRIVATE=1` in the environment lifts this.)
 - **Sandboxed answers:** `Content-Security-Policy: sandbox` makes a browser treat everything served through the gateway as coming from nowhere. A remote HTML file opened directly through it can't run scripts on the router's site, for example to call `/ubus`.
-- **No login,** like the dashboards: any LAN device may use it.
+- **No login,** like the dashboards: any LAN device may use it, identities included (see "Client certificates").
 
 ## Building
 
@@ -99,6 +121,14 @@ QUERY_STRING='url=gemini%3A%2F%2Fgemini.hjalves.dev%2F' REQUEST_METHOD=GET /tmp/
 ./router-ssh/copy gemgate/gemgate router:/www/cgi-bin/gemini
 ./router-ssh/connect 'chmod 755 /www/cgi-bin/gemini'
 ```
+
+## Tested: identities (2026-12-01)
+
+- **Certificate:** one made on the router was accepted by `openssl verify` (self-signed, ECDSA-SHA256, P-256), and `openssl x509 -fingerprint -sha256` matched the fingerprint gemgate reported.
+- **Sending it:** `bbs.geminispace.org` answered "New certificate detected" with the identity's fingerprint. No account was created on the site.
+- **Refused:** changes with GET (`405`).
+- **The test page, in headless Chromium:** `bbs.geminispace.org/?register` (`60`) showed the form; "Create and use" reloaded the page with the identity ("as uitest"). The Identities view listed it with its binding; Remove and then Delete left the list and the bindings file empty. No script errors.
+- **Size:** identities added 11 KB to the program.
 
 ## Tested (2026-11-21)
 
