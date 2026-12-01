@@ -2,7 +2,7 @@
 
 A custom OpenWrt 15.05.1 image for this router, built with the official **Image Builder** (official packages, same kernel), without LuCI and the parts an access point doesn't use. Everything we added is built in, rather than sitting in the small writable part of the flash.
 
-**Status:** **flashed on 2026-12-01 at 21:05**, with settings kept, and checked afterwards (see "Second flash" at the end). The image, built from commit `4843871`, is `sha256 85bf3202…2fccbdf4`. The first image was flashed on 2026-11-16.
+**Status:** **flashed on 2026-12-01 at 21:47**, with settings kept, and checked afterwards (see "Third flash" at the end). The image, built from commit `93836dc`, is `sha256 eb5d48e5…310596ef`. Earlier images were flashed on 2026-11-16 and at 21:05 the same day.
 
 ## What changes
 
@@ -49,7 +49,7 @@ A custom OpenWrt 15.05.1 image for this router, built with the official **Image 
   It also **restores the router's address** after a factory reset. If `lan` still has OpenWrt's default `192.168.1.1`, it sets `192.168.0.254/24`, gateway `192.168.0.1` (the Huawei) and DNS `1.1.1.1 1.0.0.1`. That default address is unreachable here, and this image has no DHCP server. Any other address, such as one kept from earlier settings, is left alone. Not restored: the Wi-Fi (OpenWrt's default is off) and the root password, which are secrets and don't belong in the image.
 
   It works whether the settings were kept from the old firmware or are fresh defaults.
-- **A patched `/sbin/ubusd`, from the next flash on (added to the build 2026-12-01, not flashed yet):** the ubus package's ubusd with the [tx queue fix](../ubusd/README.md), replacing the package's file. The original silently drops messages to a client that falls 32 behind, which was behind uhttpd's stalls and its 100% CPU hang. The build was checked: the image's `/sbin/ubusd` has the same MD5 as `ubusd/ubusd`, and the image size didn't change. opkg still lists the stock `ubus` packages.
+- **A patched `/sbin/ubusd` (since the third flash, 2026-12-01 21:47):** the ubus package's ubusd with the [tx queue fix](../ubusd/README.md), replacing the package's file. The original silently drops messages to a client that falls 32 behind, which was behind uhttpd's stalls and its 100% CPU hang. The build was checked: the image's `/sbin/ubusd` has the same MD5 as `ubusd/ubusd`, and the image size didn't change. opkg still lists the stock `ubus` packages.
 - **`/usr/sbin/uhttpd-watchdog`** and **`/etc/crontabs/root`** (since the 2026-12-01 flash). The 2015 uhttpd can hang under load: on 2026-12-01 it looped at 100% CPU with its listen queue full and ignored SIGTERM, so no page on the router answered. Every minute, cron runs the watchdog. It asks `http://127.0.0.1/favicon.svg` for up to 10 s, measuring uhttpd's CPU use meanwhile. If there's no answer, and uhttpd was busy at least 90% of that time or the previous check failed too, it kills uhttpd (`SIGKILL`) and restarts it, with a line in the system log. One slow check alone isn't enough, since a few stalled clients can hold all 3 request slots for up to 30 s. A healthy check takes about a second. The crontab also gets `crond` running, which was idle for lack of one. The first-boot script sets `cronloglevel` to 9, so cron doesn't log every run. Tested by freezing uhttpd with `SIGSTOP`: the first check logged the failure, the second restarted it.
 - **`/lib/upgrade/keep.d/openwrt-wr841n`:** future firmware upgrades with "keep settings" also keep `/srv/huawei-trafficd/`, `/srv/lanwatch/`, `/srv/weatherd/` and `/srv/gemgate/` (traffic history and public-IP log, device list, weather history, Gemini certificates and identities).
 
@@ -173,3 +173,13 @@ The image without the firewall (and with everything since 2026-11-16 built in) w
 - **Pages,** in headless Chromium with no script errors: landing page, traffic (with the public IP), devices, weather, remote, gemini (a gemgate fetch) and all six admin tabs.
 
 **Cleaned up afterwards:** `/etc/config/firewall`, `/etc/config/ubootenv` and `/etc/firewall.user` (kept from the old firmware, now unused) were deleted, and the kept `/etc/sysctl.conf` was replaced with the image's trimmed one. The admin page's factory-reset and "flash without keeping settings" warnings now say the device comes back at 192.168.0.254 with Wi-Fi off and no password, and that the data on flash is erased too. That `admin.html` runs from the writable area until the next build.
+
+## Third flash (2026-12-01, 21:47): patched ubusd
+
+The same image as the second flash, plus the [patched ubusd](../ubusd/README.md). Before building, the image's 31 files were compared with the router's: only `/sbin/ubusd` differed. The same steps as the second flash: backups in `firmware/backup/2026-12-01-ubusd/` (settings, overlay, RAM history), `sysupgrade -T`, daemons stopped, flash detached, RAM history put back. The router was offline from 36 s to 68 s after the start.
+
+**Checked afterwards:** the running ubusd (started at boot, PID 432) is the patched one (MD5 matches `ubusd/ubusd`); 46 packages; all services up; kept data intact (`identities` set back to 700); lanwatch read the Huawei's leases; uploads and samples arriving; every page and admin tab loads in headless Chromium with no errors. 908 KB free in the writable area.
+
+**The fix, on the real bus:**
+- `test/ubusdrop` with a temporary `test` object: 300 calls with the client not reading for 2 s, all 300 answered (61 before); 300 read at once, all 300 (269 before); 40 replies of 50 KB, all 40. ubusd stayed at 600 KB.
+- **uhttpd under parallel load**, the tests that earlier gave "Access denied", stalled replies and the 100% CPU hang: 12 rounds of 5 weather queries and 12 small calls at once, 204 requests, all answered, the slowest in 0.36 s; then 10 rounds with five **164 KB** replies each (an admin `file.read`), 170 requests, every large reply complete, the slowest in 0.6 s. Afterwards uhttpd was idle (no CPU over 5 s) and the watchdog had never acted.

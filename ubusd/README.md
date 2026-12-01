@@ -1,6 +1,6 @@
 # ubusd: message-queue fix for OpenWrt 15.05's ubus
 
-**Status (2026-12-01):** built and tested on the router against a separate test socket. **Not installed**: the router still runs its original `/sbin/ubusd`.
+**Status:** **installed 2026-12-01** as part of the firmware image (`/sbin/ubusd`, see the [firmware README](../firmware/README.md), "Third flash"). On the real bus, the test below then answered all 300 calls, and uhttpd survived the parallel load that used to make it fail (204 and 170 requests, all answered).
 
 ## The problem
 
@@ -59,11 +59,9 @@ To compare ubusd builds without touching the router's bus, run them on a test so
 ./ubusdrop call /tmp/test.sock 300 2 small     # N, seconds without reading, small|big
 ```
 
-## Installing (not done yet)
+## Installing
 
-ubusd is the router's core message bus: procd starts it first, and netifd, rpcd, uhttpd and our daemons all depend on it, so replacing it means a reboot. Options:
-- **In the firmware image:** add it to `firmware/build.sh` as `/sbin/ubusd`, so the next flash carries it.
-- **In the writable area:** copy it to `/sbin/ubusd` and reboot. If it failed to start, the network would be down. Failsafe mode (reset button during boot) starts without the writable area, so the original comes back.
+ubusd is the router's core message bus: procd starts it first, and netifd, rpcd, uhttpd and our daemons all depend on it, so replacing it means a reboot. It is built into the firmware image: `firmware/build.sh` installs `ubusd/ubusd` as `/sbin/ubusd`, over the ubus package's file. If a build ever failed to start, failsafe mode (reset button during boot) would start without the writable area; flashing the previous image is the way back.
 
 ## Other uhttpd problems found (not fixed)
 
