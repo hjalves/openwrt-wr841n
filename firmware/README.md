@@ -2,7 +2,7 @@
 
 A custom OpenWrt 15.05.1 image for this router, built with the official **Image Builder** (official packages, same kernel), without LuCI and the parts an access point doesn't use. Everything we added is built in, rather than sitting in the small writable part of the flash.
 
-**Status:** **flashed on 2026-11-16 at 22:54**, with settings kept, and checked afterwards (see "Flash and result" at the end). The image is `sha256 0b7a3787…8ca2c00`.
+**Status:** **flashed on 2026-12-01 at 21:05**, with settings kept, and checked afterwards (see "Second flash" at the end). The image, built from commit `4843871`, is `sha256 85bf3202…2fccbdf4`. The first image was flashed on 2026-11-16.
 
 ## What changes
 
@@ -18,19 +18,19 @@ A custom OpenWrt 15.05.1 image for this router, built with the official **Image 
 - **IPv6:** `kmod-ipv6`, `ip6tables`, `kmod-ip6tables`, `kmod-nf-ipt6`, `kmod-nf-conntrack6`, `odhcpd`, `odhcp6c`.
 - **PPP:** `ppp`, `ppp-mod-pppoe`, `kmod-ppp`, `kmod-pppoe`, `kmod-pppox`, `kmod-slhc`, `kmod-lib-crc-ccitt`.
 - **`dnsmasq`:** this router's DHCP server is off (the Huawei does DHCP). Without dnsmasq, the router sends its own DNS lookups straight to the LAN's DNS servers (1.1.1.1, 1.0.0.1): at boot, `/tmp/resolv.conf` points to the list netifd writes.
-- **Firewall, from the next build on (2026-11-24):** `firewall`, `iptables`, `libxtables`, `libip4tc`, `libip6tc`, `kmod-nf-conntrack`, `kmod-nf-nat`, `kmod-nf-nathelper`, `kmod-ipt-core`, `kmod-nf-ipt`, `kmod-ipt-conntrack`, `kmod-ipt-nat`.
+- **Firewall (since the 2026-12-01 flash; built 2026-11-24):** `firewall`, `iptables`, `libxtables`, `libip4tc`, `libip6tc`, `kmod-nf-conntrack`, `kmod-nf-nat`, `kmod-nf-nathelper`, `kmod-ipt-core`, `kmod-nf-ipt`, `kmod-ipt-conntrack`, `kmod-ipt-nat`.
   - **Why:** since the WAN port joined the LAN (2026-11-19), the only zone, `lan`, accepted everything, with no rules, while the firewall still loaded about 30 kernel modules and tracked the router's own connections. The Huawei does the routing, NAT and filtering. Bridged traffic between LAN devices was never filtered here.
   - **Result:** the image shrinks by one 64 KiB flash block (2,883,588 → 2,818,052 bytes), so the writable area grows from 1088 to 1152 KiB. It also saves the modules' RAM.
   - **Related changes:** the image carries its own `/etc/sysctl.conf`, OpenWrt's without the netfilter, bridge-netfilter and IPv6 keys, which would otherwise be reported as unknown at every boot (the IPv6 ones already were). The first-boot script only touches the firewall config where one exists. After a "keep settings" upgrade from the current firmware, the old `/etc/config/firewall` stays behind unused; it can be deleted.
   - **Left as is:** `lib/netifd/dhcp.script` still calls `fw3`, but only for IPv6-in-IPv4 (6rd) tunnels, which this router never sets up. The admin page lists `firewall` among the services it warns about stopping; with no such service it just never appears.
-- **`uboot-envtools`, from the next build on:** this TP-Link bootloader keeps no usable environment, and nothing used it.
+- **`uboot-envtools` (since the 2026-12-01 flash):** this TP-Link bootloader keeps no usable environment, and nothing used it.
 
 **Added:**
 - **Packages:** `rpcd-mod-file`, `rpcd-mod-iwinfo`, `rpcd-mod-rpcsys` and `cgi-io`, for the [admin page](../admin/README.md).
 - **Our programs**, with their configs, ACLs and pages:
   - [huawei-trafficd](../huawei-trafficd/README.md), [lanwatch](../lanwatch/README.md) and [tinymdns](../tinymdns/README.md), enabled at boot through `/etc/rc.d` links in the image;
-  - [weatherd](../weatherd/README.md) and its page, from the next build on (added 2026-11-17; the router currently runs it from the writable area);
-  - [tvremote](../tvremote/README.md) and its page, from the next build on (added 2026-11-19; the router currently runs it from the writable area);
+  - [weatherd](../weatherd/README.md) and its page, and [tvremote](../tvremote/README.md) and its page (built in since the 2026-12-01 flash; before that they ran from the writable area);
+  - [gemgate](../gemgate/README.md) (`/cgi-bin/gemini`) and its page (also since 2026-12-01);
   - the [landing page](../www/README.md), `routerinfo`, the icons;
   - the admin page and `admin-apply`.
 - **`/etc/uci-defaults/99-openwrt-wr841n`:** runs once at first boot. There's no IPv6 any more, so it:
@@ -49,8 +49,8 @@ A custom OpenWrt 15.05.1 image for this router, built with the official **Image 
   It also **restores the router's address** after a factory reset. If `lan` still has OpenWrt's default `192.168.1.1`, it sets `192.168.0.254/24`, gateway `192.168.0.1` (the Huawei) and DNS `1.1.1.1 1.0.0.1`. That default address is unreachable here, and this image has no DHCP server. Any other address, such as one kept from earlier settings, is left alone. Not restored: the Wi-Fi (OpenWrt's default is off) and the root password, which are secrets and don't belong in the image.
 
   It works whether the settings were kept from the old firmware or are fresh defaults.
-- **`/usr/sbin/uhttpd-watchdog`** and **`/etc/crontabs/root`**, from the next build on (added 2026-12-01; the router already runs them from the writable area). The 2015 uhttpd can hang under load: on 2026-12-01 it looped at 100% CPU with its listen queue full and ignored SIGTERM, so no page on the router answered. Every minute, cron runs the watchdog. It asks `http://127.0.0.1/favicon.svg` for up to 10 s, measuring uhttpd's CPU use meanwhile. If there's no answer, and uhttpd was busy at least 90% of that time or the previous check failed too, it kills uhttpd (`SIGKILL`) and restarts it, with a line in the system log. One slow check alone isn't enough, since a few stalled clients can hold all 3 request slots for up to 30 s. A healthy check takes about a second. The crontab also gets `crond` running, which was idle for lack of one. The first-boot script sets `cronloglevel` to 9, so cron doesn't log every run. Tested by freezing uhttpd with `SIGSTOP`: the first check logged the failure, the second restarted it.
-- **`/lib/upgrade/keep.d/openwrt-wr841n`:** future firmware upgrades with "keep settings" also keep `/srv/huawei-trafficd/`, `/srv/lanwatch/` and `/srv/weatherd/` (traffic history, device list, weather history).
+- **`/usr/sbin/uhttpd-watchdog`** and **`/etc/crontabs/root`** (since the 2026-12-01 flash). The 2015 uhttpd can hang under load: on 2026-12-01 it looped at 100% CPU with its listen queue full and ignored SIGTERM, so no page on the router answered. Every minute, cron runs the watchdog. It asks `http://127.0.0.1/favicon.svg` for up to 10 s, measuring uhttpd's CPU use meanwhile. If there's no answer, and uhttpd was busy at least 90% of that time or the previous check failed too, it kills uhttpd (`SIGKILL`) and restarts it, with a line in the system log. One slow check alone isn't enough, since a few stalled clients can hold all 3 request slots for up to 30 s. A healthy check takes about a second. The crontab also gets `crond` running, which was idle for lack of one. The first-boot script sets `cronloglevel` to 9, so cron doesn't log every run. Tested by freezing uhttpd with `SIGSTOP`: the first check logged the failure, the second restarted it.
+- **`/lib/upgrade/keep.d/openwrt-wr841n`:** future firmware upgrades with "keep settings" also keep `/srv/huawei-trafficd/`, `/srv/lanwatch/`, `/srv/weatherd/` and `/srv/gemgate/` (traffic history and public-IP log, device list, weather history, Gemini certificates and identities).
 
 Because our programs live in the read-only part, a factory reset no longer removes them. The admin page's texts were updated to say so. The landing page's LuCI link now only appears where LuCI exists.
 
@@ -150,3 +150,25 @@ Both are standard OpenWrt configurations.
 Old config files whose packages are gone (`luci`, `ucitrack`, `dhcp`, `upnpd`) came along with the kept settings. They're unused and harmless.
 
 **Note on SSH:** this Dropbear refuses command lines over 1024 characters ("exec request failed"). Send longer scripts on standard input instead: `./router-ssh/connect 'sh -s' < script.sh`.
+
+## Second flash (2026-12-01)
+
+The image without the firewall (and with everything since 2026-11-16 built in) was flashed with settings kept.
+
+**Before:**
+- **Build:** from `main` at `4843871`. All 30 of our files in the image (programs, pages, init scripts, ACLs, watchdog, crontab) were byte-identical to the ones the router was running. The package list was the router's 59 minus the 13 planned removals, with nothing added. The first-boot script, run on copies of the router's configs, changed nothing; on the image's default configs only the cron log level and uhttpd's IPv6 listeners; a second run changed nothing.
+- **`/srv/gemgate/` added to `/etc/sysupgrade.conf`.** The running firmware's `keep.d` predated gemgate, so its `known_hosts` and two client identities would otherwise have been lost.
+- **Backups** in `firmware/backup/2026-12-01/` (git-ignored, owner-only): `settings.tar.gz` (what the flash keeps, 45 entries) and `overlay.tar.gz` (the whole writable area).
+- **RAM history:** huawei-trafficd, weatherd and lanwatch were stopped, so their flash files were current. sysupgrade saves the kept files before it stops anything. The fine and coarse history in `/tmp` (3 days of per-minute traffic and every weather upload) was copied to the backup folder (`ram/`).
+- **Image:** copied to `/tmp`, MD5 checked, `sysupgrade -T` passed; then started detached, as on 2026-11-16.
+
+**The flash:** sysupgrade kept 45 files. The router stopped answering 33 s after the start and answered again, web server included, at 66 s. Right after boot, huawei-trafficd and weatherd were stopped, the `/tmp` history files put back (MD5 checked) and the daemons started: each loaded all 4,320 fine samples. Only the ~2 minutes of the flash are missing.
+
+**Checked afterwards:**
+- **Firmware:** 46 packages; no firewall, iptables or netfilter modules loaded. The writable area holds no program or page copies any more: **904 KB free** (was 596 KB). About 9 MB of RAM free.
+- **Services:** huawei-trafficd, lanwatch, tinymdns, weatherd, tvremote, uhttpd, rpcd, dropbear, crond (log level 9), netifd, ntpd, hostapd.
+- **Kept data:** traffic, weather and public-IP logs; lanwatch's 30 devices; gemgate's `known_hosts` and identities. The `identities` folder came back as 755 (sysupgrade stores files, not folders) and was set back to 700.
+- **Working:** huawei-trafficd sampling (signal, latency, powerline rate, public IP); lanwatch logged into the Huawei with its kept password and read 10 leases; weatherd receiving uploads; tvremote answering. DNS and internet work; the LAN bridge is `eth0 eth1`; Wi-Fi clients reconnected; no errors in the log.
+- **Pages,** in headless Chromium with no script errors: landing page, traffic (with the public IP), devices, weather, remote, gemini (a gemgate fetch) and all six admin tabs.
+
+**Cleaned up afterwards:** `/etc/config/firewall`, `/etc/config/ubootenv` and `/etc/firewall.user` (kept from the old firmware, now unused) were deleted, and the kept `/etc/sysctl.conf` was replaced with the image's trimmed one. The admin page's factory-reset and "flash without keeping settings" warnings now say the device comes back at 192.168.0.254 with Wi-Fi off and no password, and that the data on flash is erased too. That `admin.html` runs from the writable area until the next build.

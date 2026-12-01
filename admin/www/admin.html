@@ -783,7 +783,7 @@ async function viewMaintenance(v) {
         if (!await confirmAct("Flash this firmware?", [
           "Don't unplug the device while it's flashing: that can leave it unable to start. It takes a few minutes.",
           keep.checked ? "Settings are kept. Programs added after the current firmware was flashed are removed, unless the new firmware includes them."
-            : "All settings are erased: the device comes back at 192.168.1.1 with its own DHCP server, which can disturb this network."], "Flash", "danger")) return;
+            : "All settings are erased, and the data kept on flash (traffic and weather history, the device list, Gemini identities). With this project's firmware the device comes back at 192.168.0.254, with Wi-Fi off and no password; standard OpenWrt comes back at 192.168.1.1 instead, with its own DHCP server, which can disturb this network."], "Flash", "danger")) return;
         await call("rpc-sys", "upgrade_start", {keep: keep.checked});
         waitForRouter("Flashing firmware", "Don't unplug the device. This page reloads when it's back" + (keep.checked ? "." : " (if it comes back at this address)."), 300);
       };
@@ -798,9 +798,10 @@ async function viewMaintenance(v) {
   const reset = el("button", {class: "danger", text: "Reset to factory settings…"});
   reset.onclick = async () => {
     if (!await confirmAct("Erase all settings?", ["Everything changed since the firmware was flashed is erased: settings, passwords and any programs added afterwards. Programs built into the firmware stay.",
-      "The device comes back at 192.168.1.1 with its own DHCP server, which can disturb this network."], "Erase everything", "danger")) return;
+      "The data kept on flash goes too: traffic and weather history, the device list, Gemini identities.",
+      "It comes back at this address (192.168.0.254) with Wi-Fi off and no password: set one again here or over SSH, and the Huawei password for the device list."], "Erase everything", "danger")) return;
     try { await call("rpc-sys", "factory"); } catch (e) { toast(e.message); return; }
-    waitForRouter("Resetting", "The device is erasing its settings and restarting. It will come back at 192.168.1.1, not here.", 180);
+    waitForRouter("Resetting", "The device is erasing its settings and restarting. It comes back at this address, with Wi-Fi off.", 180);
   };
   v.append(
     pair(card("Backup", el("p", {class: "hint", text: "The configuration files (/etc/config and others listed for keeping), as a .tar.gz. It includes the password hash and Wi-Fi password: keep it private."}), el("div", {class: "btns"}, dl)),
@@ -808,7 +809,7 @@ async function viewMaintenance(v) {
     pair(card("Firmware upgrade", el("p", {class: "hint", text: "Use the “sysupgrade” image for this exact model. It's checked before anything is written." +
         (ri ? ` Free memory: ${fmtMB(ri.mem_available_kb * 1024)}.` : "")}),
       field("Firmware file", ffile), prog, ferr, el("div", {class: "btns"}, fbtn), fout),
-    card("Factory reset", el("p", {class: "hint", text: "Erases all settings, and programs added after the firmware was flashed."}), el("div", {class: "btns"}, reset))));
+    card("Factory reset", el("p", {class: "hint", text: "Erases all settings, the data kept on flash, and programs added after the firmware was flashed."}), el("div", {class: "btns"}, reset))));
 }
 
 /* ---------- Files (read-only) ---------- */
