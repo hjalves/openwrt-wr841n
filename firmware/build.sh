@@ -2,7 +2,7 @@
 # Builds the openwrt-wr841n firmware for the TP-Link TL-WR841N/ND v9 with the
 # OpenWrt 15.05.1 Image Builder: no LuCI/Lua, no IPv6, no PPP, no dnsmasq, no firewall;
 # with the admin page, huawei-trafficd, lanwatch, tinymdns, weatherd, tvremote and gemgate
-# built in.
+# built in, and a patched ubusd.
 #   firmware/build.sh [IMAGEBUILDER_DIR]
 # Output: firmware/bin/ (git-ignored). Nothing is flashed.
 set -e
@@ -51,6 +51,8 @@ inst 755 www/cgi-bin/routerinfo /www/cgi-bin/routerinfo
 inst 755 gemgate/gemgate /www/cgi-bin/gemini
 inst 644 gemgate/www/gemini.html /www/gemini.html
 inst 644 admin/www/admin.html /www/admin.html
+# ubusd with the tx queue fix (ubusd/README.md), replacing the ubus package's /sbin/ubusd.
+inst 755 ubusd/ubusd /sbin/ubusd
 inst 755 admin/files/admin-apply /usr/libexec/admin-apply
 inst 644 admin/files/admin.acl.json /usr/share/rpcd/acl.d/admin.json
 
