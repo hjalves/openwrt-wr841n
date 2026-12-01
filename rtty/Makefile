@@ -1,10 +1,15 @@
 # rtty 9.2.1 (no TLS) for the TL-WR841N v9 / OpenWrt 15.05.1 (MIPS32r2, uClibc).
 #
-#   make fetch   download the pinned sources into src/ (git-ignored) and verify them
+#   make fetch   unpack the pinned sources into src/ (git-ignored), verify them, apply patches/
 #   make         build ./rtty
 #
-# The downloaded sources are only compiled; their own build scripts (libev's
-# configure, rtty's CMake) are never run. ev-config.h and config.h replace them.
+# The sources are only compiled; their own build scripts (libev's configure,
+# rtty's CMake) are never run. ev-config.h and config.h replace them.
+#
+# rtty's GitHub repository (zhaojh329/rtty) disappeared in late 2026, so its
+# source is kept here: rtty-b0429e7.tar.gz is commit b0429e7 with its buffer and
+# log submodules, as fetched on 2026-11-15 (no ssl submodule, images or Chinese
+# docs). libev and inih are still downloaded.
 
 SDK ?= $(abspath ../toolchain/OpenWrt-SDK-15.05.1-ar71xx-generic_gcc-4.8-linaro_uClibc-0.9.33.2.Linux-x86_64)
 STAGING_DIR := $(SDK)/staging_dir
@@ -13,6 +18,8 @@ export STAGING_DIR
 CC = $(TOOLCHAIN)/bin/mips-openwrt-linux-uclibc-gcc
 
 RTTY_COMMIT   = b0429e7cb3531a143993af31f9da16ff16492409  # v9.2.1 + 3 commits (2026-11-07)
+RTTY_TARBALL  = rtty-b0429e7.tar.gz
+RTTY_SHA256   = 70e49d12de9fb56ad6056b2f265290e02ef351522de5e04ee3e933e0cc6de231
 LIBEV_URL     = http://dist.schmorp.de/libev/Attic/libev-4.33.tar.gz
 LIBEV_SHA256  = 507eb7b8d1015fbec5b935f34ebed15bf346bed04a11ab82b8eee848c4205aea
 INIH_URL      = https://github.com/benhoyt/inih/archive/refs/tags/r58.tar.gz
@@ -30,7 +37,11 @@ RTTY_SRC = $(wildcard src/rtty/src/*.c src/rtty/src/log/*.c src/rtty/src/buffer/
 
 .PHONY: all fetch clean distclean
 
-all: rtty
+all: rtty login/login
+
+# login(1) for rtty's terminals: OpenWrt 15.05's BusyBox has none.
+login/login: login/login.c Makefile
+	"$(CC)" $(CFLAGS) -Wall -Wextra $< -o $@ $(LDFLAGS) -lcrypt
 
 rtty: config.h ev-config.h src/ev.o src/ini.o $(RTTY_SRC) Makefile
 	@test -n "$(RTTY_SRC)" || { echo "run 'make fetch' first" >&2; exit 1; }
@@ -53,12 +64,13 @@ fetch:
 	mkdir -p src/libev src/inih
 	tar xzf src/libev.tar.gz -C src/libev --strip-components=1
 	tar xzf src/inih.tar.gz -C src/inih --strip-components=1
-	git clone -q https://github.com/zhaojh329/rtty.git src/rtty
-	git -C src/rtty checkout -q $(RTTY_COMMIT)
-	git -C src/rtty submodule update -q --init src/buffer src/log
+	echo "$(RTTY_SHA256)  $(RTTY_TARBALL)" | sha256sum -c
+	mkdir -p src/rtty
+	tar xzf $(RTTY_TARBALL) -C src/rtty --strip-components=1
+	for p in patches/*.patch; do patch -s -p1 -d src/rtty < $$p || exit 1; done
 
 clean:
-	rm -f src/ev.o src/ini.o
+	rm -f src/ev.o src/ini.o login/login
 
 distclean:
 	rm -rf src

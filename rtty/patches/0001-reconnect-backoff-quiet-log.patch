@@ -1,0 +1,104 @@
+diff -ruN a/src/net.c b/src/net.c
+--- a/src/net.c	2026-11-07 00:00:00.000000000 +0000
++++ b/src/net.c	2026-12-01 22:08:35.795614198 +0000
+@@ -35,6 +35,8 @@
+ #include "net.h"
+ #include "log/log.h"
+ 
++bool net_quiet_errors;
++
+ struct net_context {
+     struct ev_timer tmr;
+     struct ev_io iow;
+@@ -92,7 +94,8 @@
+     }
+ 
+     if (err > 0) {
+-        log_err("connect '%s' failed: %s\n", ctx->addr, strerror(err));
++        if (!net_quiet_errors)
++            log_err("connect '%s' failed: %s\n", ctx->addr, strerror(err));
+         goto err;
+     }
+ 
+@@ -110,7 +113,8 @@
+ {
+     struct net_context *ctx = container_of(w, struct net_context, tmr);
+ 
+-    log_err("connect '%s' timeout\n", ctx->addr);
++    if (!net_quiet_errors)
++        log_err("connect '%s' timeout\n", ctx->addr);
+ 
+     ev_io_stop(loop, &ctx->iow);
+     close(ctx->sock);
+@@ -152,7 +156,8 @@
+         if (errno != EINPROGRESS) {
+             char buf[128];
+             sockaddr_to_str(addr, buf, sizeof(buf));
+-            log_err("connect '%s' failed: %s\n", buf, strerror(errno));
++            if (!net_quiet_errors)
++                log_err("connect '%s' failed: %s\n", buf, strerror(errno));
+             goto err;
+         }
+         wait_connect(loop, sock, 3, addr, on_connected, arg);
+diff -ruN a/src/net.h b/src/net.h
+--- a/src/net.h	2026-11-07 00:00:00.000000000 +0000
++++ b/src/net.h	2026-12-01 22:08:56.537590041 +0000
+@@ -28,6 +28,11 @@
+ #include <sys/socket.h>
+ #include <ev.h>
+ 
++#include <stdbool.h>
++
++/* set while reconnecting, so repeated connect failures aren't logged */
++extern bool net_quiet_errors;
++
+ int tcp_connect(struct ev_loop *loop, const char *host, int port,
+                 void (*on_connected)(int sock, void *arg), void *arg);
+ 
+diff -ruN a/src/rtty.c b/src/rtty.c
+--- a/src/rtty.c	2026-11-07 00:00:00.000000000 +0000
++++ b/src/rtty.c	2026-12-01 22:08:35.795797198 +0000
+@@ -181,10 +181,18 @@
+     if (!rtty->reconnect) {
+         ev_break(rtty->loop, EVBREAK_ALL);
+     } else {
+-        int delay = rand() % 10 + 5;
++        /* Back off from 5 s to 60 s while the server stays unreachable (it may
++         * be asleep for hours), and log only the first failure, so the small
++         * in-RAM system log isn't filled with retries. */
++        int delay = rtty->reconnect_delay ? rtty->reconnect_delay : 5;
++
++        rtty->reconnect_delay = delay * 2 > 60 ? 60 : delay * 2;
++        delay += rand() % 5;
+         ev_timer_set(&rtty->tmr, delay, 0);
+         ev_timer_start(rtty->loop, &rtty->tmr);
+-        log_err("reconnect in %d seconds\n", delay);
++        if (!net_quiet_errors)
++            log_err("reconnect in %d seconds; retrying quietly (5 s, doubling up to 60 s) until connected\n", delay);
++        net_quiet_errors = true;
+     }
+ }
+ 
+@@ -367,7 +375,11 @@
+                 return -1;
+             }
+             buffer_pull(rb, NULL, msglen - 1);
++            if (net_quiet_errors)
++                log_info("connected again after retrying\n");
+             log_info("register success\n");
++            rtty->reconnect_delay = 0;
++            net_quiet_errors = false;
+             rtty_run_state(RTTY_STATE_CONNECTED);
+             rtty->registered = true;
+             rtty->last_heartbeat = 0;
+diff -ruN a/src/rtty.h b/src/rtty.h
+--- a/src/rtty.h	2026-11-07 00:00:00.000000000 +0000
++++ b/src/rtty.h	2026-12-01 22:08:35.795866157 +0000
+@@ -117,6 +117,7 @@
+     bool wait_heartbeat;
+     bool registered;
+     bool reconnect;
++    int reconnect_delay;    /* next reconnect delay, seconds; 0 = first */
+ #ifdef SSL_SUPPORT
+     struct ev_idle ssl_read_idle;
+     struct ssl_context *ssl_ctx;
