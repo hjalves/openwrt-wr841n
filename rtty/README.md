@@ -76,6 +76,8 @@ docker run -d --name rttys --restart unless-stopped -p 5912:5912 -p 5913:5913 \
 
 While asus-arch sleeps there's no terminal; rtty reconnects within a minute of it waking.
 
+**Since 2026-12-02, 09:09: rtterm on atom, over the internet.** The router connects to `home.hjalves.dev` (37.189.51.203, atom's network; port 5912 forwarded to atom), with atom's own token. Terminal: `ssh -t atom rtterm connect wr841n`. atom's rtterm is the Debian package (`rtterm` 0.1.0-1). **The link now crosses the internet without TLS:** the terminal session, including the password typed at the login prompt, can be read on the way. Tested: registration, and a full login and logout through atom. asus-arch's rtterm (below) has no device any more and is to be disabled.
+
 **Since 2026-12-01, 23:00: [rtterm](https://github.com/hjalves/rtterm) instead of rttys.** Our own terminal-only server: the device's terminal in your own terminal, `ssh -t asus-arch rtterm connect wr841n` (`~.` disconnects), no web interface. It speaks the same protocol on the same port with the same token, so the router needed no change. Installed on asus-arch as an Arch package (`rtterm` 0.1.0, from its PKGBUILD) running `rtterm.service`; `dk` is in the `rtterm` group. The Docker rttys is stopped with its auto-restart off, kept for rollback (`docker update --restart=unless-stopped rttys && docker start rttys` after `systemctl disable --now rtterm`). The rttys setup below is kept for reference.
 
 ## Build
