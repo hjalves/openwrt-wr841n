@@ -1,0 +1,131 @@
+diff -ruN a/src/command.c b/src/command.c
+--- a/src/command.c	2026-11-07 00:00:00.000000000 +0000
++++ b/src/command.c	2026-12-01 22:33:19.211305281 +0000
+@@ -22,6 +22,7 @@
+  * SOFTWARE.
+  */
+ 
++#include <stdbool.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -380,6 +381,19 @@
+             goto INVALID;
+     }
+ 
++    /* Disabled on this router: rtty runs remote commands as any named user,
++     * root included, without a password, and rttys's "Execute command" can
++     * be used by anyone who can open its web page (no TLS here). */
++    {
++        static bool logged;
++
++        if (!logged)
++            log_err("refused a remote command (disabled in this build)\n");
++        logged = true;
++        err = RTTY_CMD_ERR_PERMIT;
++        goto ERR;
++    }
++
+     if (!username[0]) {
+         err = RTTY_CMD_ERR_PERMIT;
+         goto ERR;
+diff -ruN a/src/rtty.c b/src/rtty.c
+--- a/src/rtty.c	2026-12-02 09:22:19.444566224 +0000
++++ b/src/rtty.c	2026-12-02 09:21:39.957648205 +0000
+@@ -332,6 +332,7 @@
+ 
+ static int parse_msg(struct rtty *rtty)
+ {
++    static unsigned int refused_logged;  /* message types already logged as refused */
+     struct buffer *rb = &rtty->rb;
+     int msgtype;
+     int msglen;
+@@ -397,30 +398,34 @@
+                 return -1;
+             break;
+ 
+-        case MSG_TYPE_SERIAL_PORTS:
+-            if (serial_list_ports(rtty, buffer_data(rb), msglen) < 0)
+-                return -1;
+-            buffer_pull(rb, NULL, msglen);
+-            break;
+-
+-        case MSG_TYPE_TERM_OPEN:
+-            if (term_open(rtty, buffer_data(rb), msglen) < 0)
++        case MSG_TYPE_TCP:
++            /* Only to the router's own SSH server: see tcp_handle_msg() */
++            if (tcp_handle_msg(rtty, buffer_data(rb), msglen) < 0)
+                 return -1;
+             buffer_pull(rb, NULL, msglen);
+             break;
+ 
++        case MSG_TYPE_SERIAL_PORTS:
+         case MSG_TYPE_SERIAL_OPEN:
+-            if (serial_open(rtty, buffer_data(rb), msglen) < 0)
+-                return -1;
++        case MSG_TYPE_HTTP:
++            /* Disabled on this router: they reach the serial console (a root
++             * shell without a password) and the router's own and the LAN's
++             * HTTP services, without any login on the router. What remains:
++             * the terminal (through login), file transfer from it, and TCP
++             * to the router's SSH server (which has its own login). */
++            if (!(refused_logged & (1u << msgtype)))
++                log_err("refused '%s' from the server (disabled in this build)\n", msg_type_name(msgtype));
++            refused_logged |= 1u << msgtype;
+             buffer_pull(rb, NULL, msglen);
+             break;
+ 
+-        case MSG_TYPE_TCP:
+-            if (tcp_handle_msg(rtty, buffer_data(rb), msglen) < 0)
++        case MSG_TYPE_TERM_OPEN:
++            if (term_open(rtty, buffer_data(rb), msglen) < 0)
+                 return -1;
+             buffer_pull(rb, NULL, msglen);
+             break;
+ 
++
+         case MSG_TYPE_CMD:
+             if (run_command(rtty, buffer_data(rb), msglen) < 0)
+                 return -1;
+@@ -430,9 +435,6 @@
+         case MSG_TYPE_HEARTBEAT:
+             break;
+ 
+-        case MSG_TYPE_HTTP:
+-            http_request(rtty, msglen);
+-            break;
+ 
+         default:
+             /* never to here */
+diff -ruN a/src/tcp.c b/src/tcp.c
+--- a/src/tcp.c	2026-11-07 00:00:00.000000000 +0000
++++ b/src/tcp.c	2026-12-02 09:21:54.457072087 +0000
+@@ -29,6 +29,7 @@
+ 
+ #include "rtty.h"
+ #include "tcp.h"
++#include "log/log.h"
+ 
+ #define TCP_WINDOW_SIZE (256 * 1024)
+ #define TCP_MAX_DATA_SIZE (32 * 1024)
+@@ -320,6 +321,20 @@
+         if (len != 6 || conn)
+             return -1;
+ 
++        /* This build only connects to the router's own SSH server, which
++         * has its own login: anyone posing as the server (there's no TLS)
++         * reaches nothing else. */
++        if (memcmp(data + 33, "\x7f\x00\x00\x01\x00\x16", 6)) {
++            static bool logged;
++            uint8_t result = TCP_OPEN_FAILED;
++
++            if (!logged)
++                log_err("refused a TCP connection to %u.%u.%u.%u:%u (only 127.0.0.1:22 is allowed)\n",
++                        data[33], data[34], data[35], data[36], data[37] << 8 | data[38]);
++            logged = true;
++            return tcp_send(rtty, data, TCP_OPEN_RESULT, &result, 1);
++        }
++
+         return tcp_open(rtty, data);
+ 
+     case TCP_CLOSE:

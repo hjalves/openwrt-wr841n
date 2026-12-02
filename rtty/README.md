@@ -6,7 +6,7 @@
 
 | | |
 |---|---|
-| `rtty` | 66 KiB stripped (67,892 bytes), SHA-256 `cad9c658…571ac063`. Built in: libev 4.33 and inih r58; links only to the router's uClibc, `libutil`, `libm`, `libgcc_s` |
+| `rtty` | 66 KiB stripped (67,892 bytes), SHA-256 `b141c804…bff6e4f54`. Built in: libev 4.33 and inih r58; links only to the router's uClibc, `libutil`, `libm`, `libgcc_s` |
 | `login/login` | 7.6 KiB (7,608 bytes), SHA-256 `5e047bda…9d4da6a1`: a minimal `login(1)`, which this OpenWrt lacks (see below) |
 | Flash | about 40 KB in the writable area (until it's in the firmware image) |
 | Server | `rttys` 5.6.0, the author's Docker image, on asus-arch |
@@ -15,7 +15,7 @@
 
 Everything between the router, `rttys` and your browser crosses the LAN in plain text: the terminal session, the password typed at the login prompt, transferred files. **LAN only.** Because of that:
 - a password is always required: rtty starts `login`, never a shell directly (its `-f`/`--shell` options aren't used);
-- **everything else rtty can do for the server is disabled** (`patches/0002-…`, below): stock rtty would run commands as root, open the serial console and proxy HTTP and TCP without any login on the router;
+- **everything else rtty can do for the server is disabled or restricted** (`patches/0002-…`, below): stock rtty would run commands as root, open the serial console and proxy HTTP and TCP without any login on the router. TCP is only allowed to the router's own SSH server, which has its own login;
 - `rttys` accepts the router only with a device token (`token:` in its config, `rtty.main.token` on the router);
 - the web interface itself has no password (like the router's other pages): anyone on the LAN can open it and reach the login prompt. With the features above disabled, that's as far as it gets.
 
@@ -28,7 +28,7 @@ Everything between the router, `rttys` and your browser crosses the LAN in plain
 | Execute command (`/api/cmd`) | runs a command **as any user named, root included, without a password** | refused: "operation not permitted" |
 | Serial ports | opens a serial port, e.g. `ttyATH0`, the console, which gives a root shell without a password | refused (dropped) |
 | HTTP proxy (`/api/web`) | fetches pages from addresses the router can reach, its own `127.0.0.1` included | refused (dropped) |
-| TCP forwarding (shares) | tunnels TCP to addresses the router can reach | refused (dropped) |
+| TCP forwarding (rttys shares, `rtterm nc`) | tunnels TCP to any address the router can reach | **only to `127.0.0.1:22`**, the router's SSH server; anything else gets "open failed" |
 
 Each refusal is logged on the router once per type (`refused 'http' from the server (disabled in this build)`).
 
@@ -40,7 +40,7 @@ A TLS build was measured on 2026-11-15: mbedTLS 3.6 made it 214 KiB.
 
 **Router: `rtty`** with two patches.
 
-`patches/0002-disable-commands-proxies-serial.patch` disables everything except the terminal and file transfer (table above): remote commands get rtty's own "permission denied" reply, and serial, HTTP and TCP messages are dropped. The unused code drops out of the binary (76,148 → 67,892 bytes).
+`patches/0002-restrict-server-features.patch` keeps the terminal and file transfer, allows TCP only to `127.0.0.1:22`, and disables the rest (table above): remote commands get rtty's own "permission denied" reply, and serial and HTTP messages are dropped. The unused code drops out of the binary (76,148 → 67,892 bytes). Until 2026-12-02 it also dropped all TCP (then named `0002-disable-commands-proxies-serial.patch`).
 
 `patches/0001-reconnect-backoff-quiet-log.patch`: asus-arch sleeps for hours, and stock rtty retried every 5–14 s with two error lines per try, about 500 lines an hour, which would flood the router's small in-RAM log. Now:
 - it waits 5 s, then doubles up to **60 s** between tries, back to 5 s once connected;
@@ -75,6 +75,21 @@ docker run -d --name rttys --restart unless-stopped -p 5912:5912 -p 5913:5913 \
 ```
 
 While asus-arch sleeps there's no terminal; rtty reconnects within a minute of it waking.
+
+**SSH through rtty (since 2026-12-02, 09:28):** real SSH to the router through the rtty link, with [rtterm](https://github.com/hjalves/rtterm) 0.2.0's `nc` as `ProxyCommand`. Only SSH's encrypted traffic then crosses the internet, and SSH checks the router's host key, so this replaces the missing TLS:
+
+```
+# ~/.ssh/config
+Host wr841n
+    User root
+    ProxyCommand ssh atom rtterm nc wr841n 127.0.0.1:22
+    KexAlgorithms diffie-hellman-group14-sha1
+    HostKeyAlgorithms ssh-rsa
+```
+
+The last two lines are needed for this router's dropbear 2015.67 (as in `router-ssh/`). Then `ssh wr841n`, `scp file wr841n:/tmp/`, `ssh -L 8080:127.0.0.1:80 wr841n` (the web pages at http://localhost:8080/), `ssh -D 1080 wr841n` (a SOCKS proxy into the home LAN). For this, the router's dropbear listens on all addresses, `127.0.0.1` included: its `Interface 'lan'` option was removed (the image's default config has none). With the WAN port bridged into the LAN, that adds only loopback.
+
+Tested from the VM through atom over the internet: `ssh` (login and a command in 5.3 s, most of it SSH's key exchange), `scp` of 1 MB each way (15 s up, 7.6 s down, identical), `ssh -L` to `admin.html` (0.5 s). On the LAN, through a test rtterm: `scp` of 2 MB in 9.3 s up and 4.4 s down (direct SSH: 3.9 s down; the router's CPU is the limit), `ssh -D` to the Huawei's page, and `127.0.0.1:80` and `192.168.0.1:80` refused, with a log line on the router.
 
 **Since 2026-12-02, 09:09: rtterm on atom, over the internet.** The router connects to `home.hjalves.dev` (37.189.51.203, atom's network; port 5912 forwarded to atom), with atom's own token. Terminal: `ssh -t atom rtterm connect wr841n`. atom's rtterm is the Debian package (`rtterm` 0.1.0-1). **The link now crosses the internet without TLS:** the terminal session, including the password typed at the login prompt, can be read on the way. Tested: registration, and a full login and logout through atom. asus-arch's rtterm (below) has no device any more and is to be disabled.
 
