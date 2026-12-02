@@ -1,0 +1,3 @@
+#!/bin/sh
+set -e
+[ "$1" = remove ] && systemctl disable --now rtty.service >/dev/null 2>&1 || true

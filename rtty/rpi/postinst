@@ -1,0 +1,11 @@
+#!/bin/sh
+set -e
+if [ "$1" = configure ]; then
+	if [ ! -e /etc/rtty/rtty.ini ]; then
+		install -d -m 700 /etc/rtty
+		install -m 600 /usr/share/rtty/rtty.ini.example /etc/rtty/rtty.ini
+		echo "Set id, host and token in /etc/rtty/rtty.ini, then: systemctl enable --now rtty"
+	fi
+	systemctl daemon-reload >/dev/null 2>&1 || true
+	[ -n "${2:-}" ] && systemctl try-restart rtty.service >/dev/null 2>&1 || true
+fi

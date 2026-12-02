@@ -1,0 +1,15 @@
+; rtty configuration (/etc/rtty/rtty.ini, root-only: it holds the token)
+; This build has no TLS: the terminal crosses the network in plain text.
+; Use SSH through the server (rtterm nc DEVICE 127.0.0.1:22) where possible.
+
+[rtty]
+; how the device shows on the server
+id = my-device
+description = a Debian device
+; the server (rtterm, or rttys) and its device token
+host = server.example.org
+port = 5912
+token =
+heartbeat = 30
+reconnect = true
+; never set "username": rtty would then skip the login prompt

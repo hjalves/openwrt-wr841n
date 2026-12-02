@@ -95,6 +95,25 @@ Tested from the VM through atom over the internet: `ssh` (login and a command in
 
 **Since 2026-12-01, 23:00: [rtterm](https://github.com/hjalves/rtterm) instead of rttys.** Our own terminal-only server: the device's terminal in your own terminal, `ssh -t asus-arch rtterm connect wr841n` (`~.` disconnects), no web interface. It speaks the same protocol on the same port with the same token, so the router needed no change. Installed on asus-arch as an Arch package (`rtterm` 0.1.0, from its PKGBUILD) running `rtterm.service`; `dk` is in the `rtterm` group. The Docker rttys is stopped with its auto-restart off, kept for rollback (`docker update --restart=unless-stopped rttys && docker start rttys` after `systemctl disable --now rtterm`). The rttys setup below is kept for reference.
 
+## Raspberry Pi: `rpi/`
+
+`rpi/` builds the same rtty (same source and both patches) as a Debian package, natively on the Pi, and keeps the result: `rpi/rtty_9.2.1-2_armhf.deb` (armhf, built on the Pi 1 under Raspbian 13).
+
+- **From the workstation:** `rtty/rpi/build-on-pi.sh [host]` (default host `rpi`) copies what's needed to `~/src/rtty` on the Pi, builds there over SSH (about 2½ minutes on a Pi 1) and brings the `.deb` back into `rpi/`. Rebuilds give the same `rtty` binary; only the package's timestamps change.
+- **On the Pi itself:** in a copy of `rtty/`, `sh rpi/build-deb.sh`. It needs `gcc`, `make`, `curl`, `patch` and `dpkg-deb`.
+- **Install:** `sudo apt install ./rtty_9.2.1-2_armhf.deb`.
+
+The package installs:
+- `/usr/sbin/rtty`;
+- `rtty.service`, which runs `rtty --conf /etc/rtty/rtty.ini`;
+- an example config. On first install it becomes `/etc/rtty/rtty.ini` (root-only, as it holds the token), and nothing starts until you set `id`, `host` and `token` and run `systemctl enable --now rtty`.
+
+The settings sit in that file rather than on the command line, so the token isn't visible in `ps`. It uses the device's own `login`, and has no TLS. Never set `username` in the file: rtty would then skip the login prompt.
+
+**64-bit time on 32-bit ARM:** Debian 13 builds with a 64-bit `time_t` there. libev, set up for the router by `ev-config.h`, reads the clock with the raw 32-bit `clock_gettime` system call into a 64-bit `timespec`, so every timer fired at once: rtty reported "register timeout" right after connecting, and reconnected in a tight loop. `rpi/ev-config.h` uses the C library's `clock_gettime()` instead (package revision 2).
+
+**Installed on the Raspberry Pi 1** (`rpi`, Raspbian 13, armv6) on 2026-12-02 as `rtty_9.2.1-2_armhf.deb`, connected to rtterm on atom (`home.hjalves.dev`, atom's token) as device `rpi`. On atom, `ssh rpi` goes through it (`~/.ssh/config`: `ProxyCommand rtterm nc rpi 127.0.0.1:22`). Tested through atom: the Pi's login prompt with `rtterm connect rpi`; SSH from the VM with `ProxyCommand ssh atom rtterm nc rpi 127.0.0.1:22`, by key; the host key matched the Pi's; it stayed registered through its heartbeats. Minor: when a terminal opens, the Pi's rtty may log "read from pty failed: Resource temporarily unavailable" (a non-blocking read with nothing to read yet, logged as an error); it's harmless.
+
 ## Build
 
 From the workspace root, with the OpenWrt SDK in `toolchain/` (see the top-level README):

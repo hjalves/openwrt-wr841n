@@ -1,0 +1,13 @@
+[Unit]
+Description=rtty: terminal access through an rtty server (rtterm or rttys)
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/rtty/rtty.ini
+
+[Service]
+ExecStart=/usr/sbin/rtty --conf /etc/rtty/rtty.ini
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

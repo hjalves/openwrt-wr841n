@@ -1,0 +1,6 @@
+#!/bin/sh
+set -e
+case "$1" in
+	remove) systemctl daemon-reload >/dev/null 2>&1 || true ;;
+	purge) rm -rf /etc/rtty; systemctl daemon-reload >/dev/null 2>&1 || true ;;
+esac
