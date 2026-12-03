@@ -1603,6 +1603,11 @@ static unsigned plc_misses;
 static uint32_t plc_last_ok;        /* time of the last reading */
 static uint16_t plc_last_down, plc_last_up;
 static char plc_error[112];
+/* Set up but not open: the interface may not exist yet (at boot netifd creates
+ * br-lan after we start) or may have been recreated. Retried at every sample. */
+static bool plc_wanted;
+static bool plc_failing;            /* the failure is logged; log the recovery */
+static bool plc_open(void);
 
 static bool parse_mac(const char *s, uint8_t *m)
 {
@@ -1684,7 +1689,7 @@ static void plc_request(void)
 	uint8_t f[60] = { 0 };
 	struct sockaddr_ll sa = { .sll_family = AF_PACKET, .sll_ifindex = plc_ifindex, .sll_halen = 6 };
 
-	if (plc_fd.fd < 0)
+	if (plc_fd.fd < 0 && (!plc_wanted || !plc_open()))
 		return;
 	if (plc_waiting && ++plc_misses >= PLC_MISSES)
 		snprintf(plc_error, sizeof(plc_error), "no answer from the coordinator (%u requests)", plc_misses);
@@ -1697,10 +1702,23 @@ static void plc_request(void)
 	f[16] = MMT_NW_STATS >> 8;
 	/* f[17..18]: fragmentation info 0 = not fragmented; no payload */
 	memcpy(sa.sll_addr, plc_cco, 6);
-	if (sendto(plc_fd.fd, f, sizeof(f), 0, (struct sockaddr *)&sa, sizeof(sa)) < 0)
+	if (sendto(plc_fd.fd, f, sizeof(f), 0, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
 		snprintf(plc_error, sizeof(plc_error), "send on %s: %s", cfg_plc_iface, strerror(errno));
-	else
+		/* the interface is gone or was recreated (e.g. a network restart):
+		 * reopen at the next sample, by name, so it binds to the current
+		 * one. Other errors (also ENXIO on a bridge without ports) keep it. */
+		if (if_nametoindex(cfg_plc_iface) != (unsigned)plc_ifindex) {
+			if (!plc_failing)
+				syslog(LOG_WARNING, "powerline rate: %s; retrying every sample", plc_error);
+			plc_failing = true;
+			uloop_fd_delete(&plc_fd);
+			close(plc_fd.fd);
+			plc_fd.fd = -1;
+			plc_waiting = false;
+		}
+	} else {
 		plc_waiting = true;
+	}
 }
 
 static bool plc_open(void)
@@ -1732,9 +1750,19 @@ static bool plc_open(void)
 	}
 	plc_fd.cb = plc_cb;
 	uloop_fd_add(&plc_fd, ULOOP_READ);
+	plc_wanted = true;
+	plc_error[0] = '\0';
+	plc_misses = 0;
+	if (plc_failing)
+		syslog(LOG_NOTICE, "powerline rate: %s works again", cfg_plc_iface);
+	plc_failing = false;
 	return true;
 fail:
-	syslog(LOG_ERR, "powerline rate disabled: %s", plc_error);
+	/* likely temporary (no such interface yet): log once, retry every sample */
+	plc_wanted = true;
+	if (!plc_failing)
+		syslog(LOG_WARNING, "powerline rate unavailable: %s; retrying every sample", plc_error);
+	plc_failing = true;
 	if (plc_fd.fd >= 0)
 		close(plc_fd.fd);
 	plc_fd.fd = -1;
