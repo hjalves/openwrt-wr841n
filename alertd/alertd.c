@@ -948,8 +948,10 @@ static void call_complete(struct ubus_request *req, int ret)
 {
 	struct call *c = container_of(req, struct call, req);
 
-	if (ret)
+	if (ret) {
 		c->ok = false;
+		obj_id[c->obj] = 0;   /* e.g. the daemon restarted under a new object ID: look it up again */
+	}
 	call_finish(c);
 }
 

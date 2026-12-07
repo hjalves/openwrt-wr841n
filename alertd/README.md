@@ -6,7 +6,7 @@ alertd watches what the router's daemons already collect and sends push notifica
 
 | | |
 |---|---|
-| Binary | `alertd`, 129 KiB stripped (132,052 bytes), mostly BearSSL (linked statically). Links only to the router's `libubus`, `libubox`, uClibc and `libgcc_s` |
+| Binary | `alertd`, 129 KiB stripped (132,084 bytes), mostly BearSSL (linked statically). Links only to the router's `libubus`, `libubox`, uClibc and `libgcc_s` |
 | RAM on the router | about 800 KB resident; available memory dropped by about 260 KB when it started. Each send forks a child for a few seconds |
 | A send | 2.6 s from the router to ntfy.sh (DNS, TLS 1.2, request and answer) |
 | Flash | the binary, an init script and `/etc/config/alertd`; nothing written at run time (state lives in RAM) |
@@ -110,6 +110,7 @@ The Makefile reuses `gemgate/bearssl` and gemgate's MIPS build of it. `make nati
 - **New devices:** a name with a quote, a backslash and a newline arrived escaped and readable; a private MAC was ignored; a device with no name or IP read "unknown, no IP"; 7 at once gave 5 messages and "2 more new devices". Two bugs found and fixed: the device list was refreshed only every 5 minutes (counts compared against themselves), and IPs and MACs were cut 3 characters short by the text cleaner.
 - **Weather station silent** 90 s (limit 1 min) and back; **frost** and **low memory** fired once and stayed firing while their conditions held.
 - **A hung daemon** (`huawei.traffic latest` never answering): polling went on, lanwatch still reported a new device, `status` answered in 3–5 ms, one log line.
+- **A restarted daemon** (found after the 2026-12-07 flash, fixed then): a restarted daemon registers its ubus object under a new ID. A call to the old ID fails at once with "not found", and alertd kept the stale ID, so that source stayed off until alertd itself restarted (only a timeout cleared the ID). Now any failed call clears it. On the router, huawei-trafficd and weatherd were restarted while alertd ran: one poll later both were "isn't answering", the next one "answers again".
 - **Queue:** 20 messages while the server answered 500: 16 kept, 4 dropped, retries after 30 s and then 60 s; once it answered 200, the first message was "message 5 (4 earlier alerts dropped)" and all 16 arrived.
 - **HTTPS:** without `ca_file`, the test server's certificate was refused (BearSSL error 62, not trusted) and the message kept for retry; with `ca_file`, delivered. A 400 answer dropped the message.
 
