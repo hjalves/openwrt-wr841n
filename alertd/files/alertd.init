@@ -8,7 +8,8 @@ PROG=/usr/sbin/alertd
 
 RULE_OPTIONS="internet internet_minutes degraded network_type network_type_minutes public_ip
 	new_device new_device_private weather_silent_minutes frost_below gust_above rain_above
-	rsrp_below sinr_below signal_minutes low_memory_kb low_memory_minutes low_flash_kb boot"
+	rsrp_below sinr_below signal_minutes low_memory_kb low_memory_minutes low_flash_kb
+	offline_minutes watch_online watch_offline boot"
 
 start_service() {
 	local enabled server topic token ca_file interval prefix o v

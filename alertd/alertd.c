@@ -81,6 +81,7 @@ static struct opt opts[] = {
 	{ "rsrp_below", 0, false }, { "sinr_below", 0, false }, { "signal_minutes", 30, true },
 	{ "low_memory_kb", 3072, true }, { "low_memory_minutes", 5, true },
 	{ "low_flash_kb", 200, true },
+	{ "offline_minutes", 5, true },
 	{ "boot", 1, true },
 };
 
@@ -98,6 +99,68 @@ static bool opt_on(const char *name)  { struct opt *o = opt_find(name); return o
 static bool opt_set(const char *name) { struct opt *o = opt_find(name); return o && o->set; }
 static long opt_val(const char *name) { struct opt *o = opt_find(name); return o ? o->value : 0; }
 
+/* Watched devices: an event when one comes online or goes offline */
+#define WATCH_MAX 16
+enum { W_UNKNOWN, W_ONLINE, W_OFFLINE };
+static struct watch {
+	char mac[18];
+	bool on, off;            /* in watch_online / watch_offline */
+	int state;
+	time_t away_since;       /* lanwatch says offline, waiting out offline_minutes */
+	time_t since;            /* when the current state began (0 = baseline) */
+} watches[WATCH_MAX];
+static unsigned nwatch;
+
+/* "aa:bb:cc:dd:ee:ff" in any case; false if it isn't a MAC */
+static bool mac_norm(const char *in, size_t len, char out[18])
+{
+	size_t i;
+
+	if (len != 17)
+		return false;
+	for (i = 0; i < 17; i++) {
+		char c = in[i];
+
+		if (i % 3 == 2 ? c != ':' && c != '-' : !isxdigit((unsigned char)c))
+			return false;
+		out[i] = i % 3 == 2 ? ':' : (char)tolower((unsigned char)c);
+	}
+	out[17] = 0;
+	return true;
+}
+
+/* watch_online / watch_offline: MACs separated by spaces or commas */
+static bool watch_parse(const char *list, bool online)
+{
+	const char *p = list;
+
+	while (*p) {
+		size_t n = strcspn(p, " ,");
+		char mac[18];
+		unsigned i;
+
+		if (n) {
+			if (!mac_norm(p, n, mac))
+				return false;
+			for (i = 0; i < nwatch && strcmp(watches[i].mac, mac); i++)
+				;
+			if (i == nwatch) {
+				if (nwatch == WATCH_MAX)
+					return false;
+				memset(&watches[nwatch], 0, sizeof(watches[0]));
+				memcpy(watches[nwatch++].mac, mac, sizeof(mac));
+			}
+			if (online)
+				watches[i].on = true;
+			else
+				watches[i].off = true;
+		}
+		p += n;
+		p += strspn(p, " ,");
+	}
+	return true;
+}
+
 /* "-o name=value"; an empty value unsets it (rule off) */
 static bool opt_parse(const char *s)
 {
@@ -109,6 +172,8 @@ static bool opt_parse(const char *s)
 		return false;
 	memcpy(name, s, eq - s);
 	name[eq - s] = 0;
+	if (!strcmp(name, "watch_online") || !strcmp(name, "watch_offline"))
+		return watch_parse(eq + 1, name[6] == 'o' && name[7] == 'n');
 	if (!(o = opt_find(name)))
 		return false;
 	if (!eq[1]) {
@@ -687,8 +752,8 @@ static void send_retry_now(void)
 
 struct device_info {
 	char mac[18], ip[16], name[48], vendor[40];
-	bool private_mac;
-	uint32_t first_seen;
+	bool private_mac, online;
+	uint32_t first_seen, last_seen;
 };
 
 static struct {
@@ -704,7 +769,7 @@ static struct {
 
 static struct {
 	bool ok, have_devices;
-	uint32_t devices, new_count;
+	uint32_t devices, new_count, sweeps;
 	unsigned ndev;
 	struct device_info dev[DEV_MAX];
 	time_t devices_fetched;
@@ -850,6 +915,8 @@ static void parse_lanwatch_status(struct blob_attr *t)
 	get_uint(find(t, "devices"), &lw.devices);
 	if (!get_uint(find(t, "new"), &lw.new_count))
 		lw.new_count = 0;
+	if (!get_uint(find(t, "sweeps"), &lw.sweeps))
+		lw.sweeps = 0;
 }
 
 static void parse_lanwatch_devices(struct blob_attr *t)
@@ -875,6 +942,9 @@ static void parse_lanwatch_devices(struct blob_attr *t)
 		clean_text(x->name, sizeof(x->name), get_str(find(d, "name")));
 		clean_text(x->vendor, sizeof(x->vendor), get_str(find(d, "vendor")));
 		x->private_mac = find(d, "private_mac") && blobmsg_get_bool(find(d, "private_mac"));
+		x->online = find(d, "online") && blobmsg_get_bool(find(d, "online"));
+		if (!get_uint(find(d, "last_seen"), &x->last_seen))
+			x->last_seen = 0;
 	}
 	lw.have_devices = true;
 	lw.devices_fetched = time(NULL);
@@ -1011,8 +1081,8 @@ static void poll_start(struct uloop_timeout *t)
 	call_start(C_TR_LATEST, OBJ_TRAFFIC, "latest", parse_traffic_latest);
 	call_start(C_TR_STATUS, OBJ_TRAFFIC, "status", parse_traffic_status);
 	call_start(C_LW_STATUS, OBJ_LANWATCH, "status", parse_lanwatch_status);
-	want_devices = opt_on("new_device") &&
-		(!lw.have_devices || devices_due || time(NULL) - lw.devices_fetched >= 300);
+	want_devices = nwatch || (opt_on("new_device") &&
+		(!lw.have_devices || devices_due || time(NULL) - lw.devices_fetched >= 300));
 	calls[C_LW_DEVICES].ok = false;
 	if (want_devices)
 		call_start(C_LW_DEVICES, OBJ_LANWATCH, "devices", parse_lanwatch_devices);
@@ -1209,6 +1279,75 @@ static char last_public_ip[16];
 static uint32_t devices_seen_until;     /* newest first_seen already handled */
 static time_t started;
 
+static void device_label(const struct device_info *d, char *out, size_t size)
+{
+	if (d->name[0] && d->vendor[0])
+		snprintf(out, size, "%s (%s)", d->name, d->vendor);
+	else
+		snprintf(out, size, "%s", d->name[0] ? d->name : d->vendor[0] ? d->vendor : "unknown");
+}
+
+/* Watched devices. lanwatch calls a device online when it was seen in the last two sweeps
+ * (about 11 minutes); going offline also waits offline_minutes, so a dozing phone doesn't
+ * flap. Nothing fires until lanwatch has swept twice since it started: that state is the
+ * baseline (after a restart every device starts as "not seen"). */
+static void check_watches(time_t now)
+{
+	unsigned i, j;
+	char t[32], label[100];
+
+	if (!nwatch || !lw.ok || !calls[C_LW_DEVICES].ok || lw.sweeps < 2 || !clock_ok(now))
+		return;
+	for (i = 0; i < nwatch; i++) {
+		struct watch *w = &watches[i];
+		const struct device_info *d = NULL;
+		struct device_info none;
+		bool online;
+
+		for (j = 0; j < lw.ndev; j++)
+			if (!strcmp(lw.dev[j].mac, w->mac))
+				d = &lw.dev[j];
+		if (!d) {   /* forgotten by lanwatch, or never seen */
+			memset(&none, 0, sizeof(none));
+			memcpy(none.mac, w->mac, sizeof(none.mac));
+			d = &none;
+		}
+		online = d->online;
+		device_label(d, label, sizeof(label));
+		if (online) {
+			w->away_since = 0;
+			if (w->state == W_OFFLINE && w->on) {
+				struct msg *m = queue_add("device", MSG_EVENT, now, 3, "green_circle");
+
+				msg_set(m, "Device online", "%s is online at %s: %s, %s", label, when(now, t, sizeof(t)),
+				        d->ip[0] ? d->ip : "no IP", w->mac);
+			}
+			if (w->state != W_ONLINE)
+				w->since = w->state == W_UNKNOWN ? 0 : now;
+			w->state = W_ONLINE;
+		} else if (w->state == W_UNKNOWN) {
+			w->state = W_OFFLINE;
+		} else if (w->state == W_ONLINE) {
+			if (!w->away_since)
+				w->away_since = now;
+			if (now - w->away_since >= opt_val("offline_minutes") * 60) {
+				w->state = W_OFFLINE;
+				w->since = now;
+				w->away_since = 0;
+				if (w->off) {
+					struct msg *m = queue_add("device", MSG_EVENT, now, 3, "red_circle");
+
+					if (d->last_seen)
+						msg_set(m, "Device offline", "%s went offline: last seen %s, %s, %s", label,
+						        when(d->last_seen, t, sizeof(t)), d->ip[0] ? d->ip : "no IP", w->mac);
+					else
+						msg_set(m, "Device offline", "%s went offline, %s", label, w->mac);
+				}
+			}
+		}
+	}
+}
+
 static void check_new_devices(time_t now)
 {
 	unsigned i, shown = 0, more = 0;
@@ -1238,10 +1377,7 @@ static void check_new_devices(time_t now)
 			struct msg *m = queue_add("new_device", MSG_EVENT, d->first_seen, 3, "new");
 			char label[100];
 
-			if (d->name[0] && d->vendor[0])
-				snprintf(label, sizeof(label), "%s (%s)", d->name, d->vendor);
-			else
-				snprintf(label, sizeof(label), "%s", d->name[0] ? d->name : d->vendor[0] ? d->vendor : "unknown");
+			device_label(d, label, sizeof(label));
 			msg_set(m, "New device", "New device on the LAN at %s: %s, %s, %s",
 			        when(d->first_seen, t, sizeof(t)), label, d->ip[0] ? d->ip : "no IP", d->mac);
 			shown++;
@@ -1358,6 +1494,9 @@ static void evaluate(time_t now)
 	/* new devices */
 	if (opt_on("new_device") && lw.ok)
 		check_new_devices(now);
+
+	/* watched devices coming online / going offline */
+	check_watches(now);
 
 	/* weather station silent */
 	if (opt_set("weather_silent_minutes") && opt_val("weather_silent_minutes") > 0 && wx.ok && wx.time && clock_ok(now)) {
@@ -1559,6 +1698,22 @@ static int m_status(struct ubus_context *ctx, struct ubus_object *obj, struct ub
 	blobmsg_add_u8(&b, "lanwatch", lw.ok);
 	blobmsg_add_u8(&b, "weather", wx.ok);
 	blobmsg_close_table(&b, t);
+	a = blobmsg_open_array(&b, "watch");
+	for (i = 0; i < nwatch; i++) {
+		static const char *const wn[] = { "unknown", "online", "offline" };
+
+		t = blobmsg_open_table(&b, NULL);
+		blobmsg_add_string(&b, "mac", watches[i].mac);
+		blobmsg_add_u8(&b, "online_alert", watches[i].on);
+		blobmsg_add_u8(&b, "offline_alert", watches[i].off);
+		blobmsg_add_string(&b, "state", wn[watches[i].state]);
+		if (watches[i].since)
+			blobmsg_add_u32(&b, "since", (uint32_t)watches[i].since);
+		if (watches[i].away_since)
+			blobmsg_add_u32(&b, "away_since", (uint32_t)watches[i].away_since);
+		blobmsg_close_table(&b, t);
+	}
+	blobmsg_close_array(&b, a);
 	a = blobmsg_open_array(&b, "queue");
 	for (i = 0; i < queued; i++) {
 		t = blobmsg_open_table(&b, NULL);

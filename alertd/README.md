@@ -6,7 +6,7 @@ alertd watches what the router's daemons already collect and sends push notifica
 
 | | |
 |---|---|
-| Binary | `alertd`, 129 KiB stripped (132,084 bytes), mostly BearSSL (linked statically). Links only to the router's `libubus`, `libubox`, uClibc and `libgcc_s` |
+| Binary | `alertd`, 132 KiB stripped (135,140 bytes), mostly BearSSL (linked statically). Links only to the router's `libubus`, `libubox`, uClibc and `libgcc_s` |
 | RAM on the router | about 800 KB resident; available memory dropped by about 260 KB when it started. Each send forks a child for a few seconds |
 | A send | 2.6 s from the router to ntfy.sh (DNS, TLS 1.2, request and answer) |
 | Flash | the binary, an init script and `/etc/config/alertd`; nothing written at run time (state lives in RAM) |
@@ -42,6 +42,7 @@ Defaults in brackets; each can be turned off in `/etc/config/alertd`.
 | `frost`, `gust`, `rain` [off] | `temp ≤ frost_below`, `gust ≥ gust_above`, `rain_rate ≥ rain_above`, in weatherd's units (0.1 °C, 0.1 m/s, 0.1 mm/h); clears one unit beyond; 1 h cooldown; no "over" message | "Frost warning: 1.5 °C outside", "Strong wind: gusts of 72 km/h", "Heavy rain: 12.0 mm/h" |
 | `low_memory` [on, 5 min] | `MemAvailable` below `low_memory_kb` (3072) | "Router low on memory: 2.1 MB available" / "Router memory back to normal" |
 | `low_flash` [on, 2 min] | free space on the writable flash (`/overlay`) below `low_flash_kb` (200); clears at 50% above it. The overlay fills in jumps (installs, copied files), not slowly, so the hold is a fixed 2 minutes. When it's full, `uci commit` fails, so settings no longer save | "Router flash nearly full: 180 KB free of 1.1 MB. Settings may fail to save." / "Router flash space back to normal (688 KB free of 1.1 MB)" |
+| `watch_online`, `watch_offline` [empty] | lists of MACs. lanwatch calls a device online when it was seen in its last two sweeps (about 11 minutes); going offline also waits `offline_minutes` (5) more, so a dozing phone doesn't flap. Nothing fires until lanwatch has swept twice since it started (after a restart every device starts as "not seen"); the state then is the baseline. While any device is watched, lanwatch's device list is read every check. At most 16 devices | "phone (Apple) is online at 21:38: 192.168.0.150, aa:bb:…" / "macbook (Apple) went offline: last seen 21:26, 192.168.0.105, 14:7f:…" |
 | `boot` [on] | at start, the router has been up less than 10 minutes | "Router restarted at 14:02 (up 2 min)" |
 
 Device names come from the LAN and are untrusted: they're cleaned to valid UTF-8 without control characters, and JSON-escaped.
@@ -68,7 +69,7 @@ The JSON body carries non-ASCII text, which HTTP headers handle badly. A self-ho
 
 | Method | Arguments | |
 |---|---|---|
-| `status` | none | rules (state, since, detail), whether each source answers, the queue (key, time, title), sends ok/failed, the last send's time and result, the retry delay, the server, and the topic's first 4 characters |
+| `status` | none | rules (state, since, detail), whether each source answers, the queue (key, time, title), sends ok/failed, the last send's time and result, the retry delay, the server, the topic's first 4 characters, and each watched device (`mac`, `online_alert`, `offline_alert`, `state`: unknown, online or offline, `since`, `away_since` while waiting out `offline_minutes`) |
 | `send` | `message`, `title` (optional), `priority` (1–5, optional) | queues a message, for scripts: `ubus call alertd send '{"title":"Backup","message":"done"}'` |
 | `test` | none | queues a test notification |
 
@@ -110,6 +111,7 @@ The Makefile reuses `gemgate/bearssl` and gemgate's MIPS build of it. `make nati
 - **New devices:** a name with a quote, a backslash and a newline arrived escaped and readable; a private MAC was ignored; a device with no name or IP read "unknown, no IP"; 7 at once gave 5 messages and "2 more new devices". Two bugs found and fixed: the device list was refreshed only every 5 minutes (counts compared against themselves), and IPs and MACs were cut 3 characters short by the text cleaner.
 - **Weather station silent** 90 s (limit 1 min) and back; **frost** and **low memory** fired once and stayed firing while their conditions held.
 - **A hung daemon** (`huawei.traffic latest` never answering): polling went on, lanwatch still reported a new device, `status` answered in 3–5 ms, one log line.
+- **Watched devices** (2026-12-07; the mock lanwatch given `online`, `last_seen` and `sweeps`): with lanwatch at 1 sweep, both devices stayed "unknown" and nothing fired; at 5 sweeps the baseline (one online, one offline) sent nothing. A device configured as `AA-BB-CC-00-00-01` matched lanwatch's lowercase MAC. Coming online alerted at once; offline for 25 s with `offline_minutes 1` sent nothing; offline for good alerted after the minute, with lanwatch's last-seen time; back online alerted again; a device only on `watch_online` going offline sent nothing. A malformed MAC stops alertd with "bad option". On the router, through the admin page: ticking the Chromecast gave both lists and a watched device "online"; unticking removed the lists.
 - **A restarted daemon** (found after the 2026-12-07 flash, fixed then): a restarted daemon registers its ubus object under a new ID. A call to the old ID fails at once with "not found", and alertd kept the stale ID, so that source stayed off until alertd itself restarted (only a timeout cleared the ID). Now any failed call clears it. On the router, huawei-trafficd and weatherd were restarted while alertd ran: one poll later both were "isn't answering", the next one "answers again".
 - **Queue:** 20 messages while the server answered 500: 16 kept, 4 dropped, retries after 30 s and then 60 s; once it answered 200, the first message was "message 5 (4 earlier alerts dropped)" and all 16 arrived.
 - **HTTPS:** without `ca_file`, the test server's certificate was refused (BearSSL error 62, not trusted) and the message kept for retry; with `ca_file`, delivered. A 400 answer dropped the message.
