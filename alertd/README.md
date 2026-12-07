@@ -2,7 +2,7 @@
 
 alertd watches what the router's daemons already collect and sends push notifications to a phone through [ntfy](https://ntfy.sh): when the internet goes down (reported when it's back, with the times), when it's degraded or drops to 3G, when the public IP changes, when a new device joins the LAN, when the weather station goes silent, and so on.
 
-**Status (2026-12-07):** built, tested natively against mock daemons, sent to ntfy.sh from the VM and from the router, and run on the router from `/tmp`. **Not installed yet**, and not in the firmware build.
+**Status:** **installed on the router on 2026-12-07** (writable area: `/usr/sbin/alertd`, `/etc/init.d/alertd` enabled, `/etc/config/alertd` root-only with the owner's topic), and tested there with a simulated outage. Not yet in the firmware build.
 
 | | |
 |---|---|
@@ -116,4 +116,17 @@ The Makefile reuses `gemgate/bearssl` and gemgate's MIPS build of it. `make nati
 
 **On the router,** from `/tmp`: 792 KB resident at start (`MemAvailable` 13,460 → 13,200 KB), 804 KB later; all three sources answering; a send to ntfy.sh in 2.6 s; the sending child peaked at about 800 KB.
 
-**Not tested yet:** a real outage (the powerline adapter unplugged for 5 minutes) and the init script on the router.
+**Installed on the router** with the init script: alertd runs with neither the topic on its command line nor in its environment, all three sources answer, and the test notification reached the owner's phone.
+
+**Simulated outage on the router** (the powerline adapter also powers the router, so unplugging it wasn't an option): reject routes for the ping targets (1.1.1.1, 8.8.8.8) and ntfy.sh's three addresses, for about 6 minutes. That affects only the router's own traffic; the LAN's devices use the Huawei directly.
+
+| Time | |
+|---|---|
+| 20:28:04 | routes added |
+| ~20:30 | first sample with no ping answered; rule pending |
+| 20:32:41 | after 3 minutes: "Internet down since 20:29: no internet (pings failed)" queued; sending failed ("Network is unreachable"), retried after 30 s, 60 s, 120 s |
+| 20:34:12 | routes removed |
+| 20:34:41 | the next sample answered; rule resolved; the unsent problem and its resolution became one message |
+| 20:34:42 | delivered at once, despite the 2-minute backoff: "Internet back. Down 20:29–20:34 (5 min): no internet (pings failed)" |
+
+No "degraded" alert followed. Not reproduced on the router: the Huawei itself disappearing ("Huawei router not answering"), tested natively.

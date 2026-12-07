@@ -2,7 +2,7 @@
 # Builds the openwrt-wr841n firmware for the TP-Link TL-WR841N/ND v9 with the
 # OpenWrt 15.05.1 Image Builder: no LuCI/Lua, no IPv6, no PPP, no dnsmasq, no firewall;
 # with the admin page, huawei-trafficd, lanwatch, tinymdns, weatherd, tvremote and gemgate
-# built in, and a patched ubusd and rtty.
+# built in, and a patched ubusd, rtty and alertd.
 #   firmware/build.sh [IMAGEBUILDER_DIR]
 # Output: firmware/bin/ (git-ignored). Nothing is flashed.
 set -e
@@ -59,6 +59,13 @@ inst 755 rtty/files/rtty.init /etc/init.d/rtty
 inst 644 rtty/files/rtty.config /etc/config/rtty
 ln -s ../init.d/rtty "$STAGE/etc/rc.d/S99rtty"
 ln -s ../init.d/rtty "$STAGE/etc/rc.d/K10rtty"
+# alertd (alertd/README.md): push alerts through ntfy; enabled at boot, but it only starts once
+# a topic is set on the router (uci set alertd.main.topic=...), which keeps /etc/config/alertd.
+inst 755 alertd/alertd /usr/sbin/alertd
+inst 755 alertd/files/alertd.init /etc/init.d/alertd
+inst 644 alertd/files/alertd.config /etc/config/alertd
+ln -s ../init.d/alertd "$STAGE/etc/rc.d/S96alertd"
+ln -s ../init.d/alertd "$STAGE/etc/rc.d/K10alertd"
 # ubusd with the tx queue fix (ubusd/README.md), replacing the ubus package's /sbin/ubusd.
 inst 755 ubusd/ubusd /sbin/ubusd
 inst 755 admin/files/admin-apply /usr/libexec/admin-apply
