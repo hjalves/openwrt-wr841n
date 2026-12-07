@@ -72,6 +72,15 @@ button:disabled{opacity:.55;cursor:default}
 pre.log{margin:0;max-height:480px;overflow:auto;white-space:pre-wrap;word-break:break-word}
 .crumbs{gap:4px;font-size:15px}.nowrap{white-space:nowrap}td.fname{overflow-wrap:anywhere}
 table.files td.num{white-space:nowrap}table.files td.fname button{text-align:left}table.files .badge{margin-left:6px}
+.narrow-only{display:none}
+@media (max-width:600px){
+table.stack thead th:not(:has(button.sort)){display:none}table.stack thead tr{display:flex;gap:4px 16px;flex-wrap:wrap}table.stack thead th{border:0;padding:0 0 6px}
+table.stack tbody tr{display:grid;grid-template-columns:1fr auto;gap:4px 12px;padding:10px 0;border-bottom:1px solid var(--border)}
+table.stack td{border:0;padding:0;max-width:none}table.stack td.full{grid-column:1/-1}
+table.svc td:first-child{font-weight:500}table.svc td.st{display:flex;gap:10px;justify-content:flex-end;font-size:13px}
+table.procs tbody tr{grid-template-columns:repeat(3,auto) 1fr}table.procs td.num{text-align:left}
+table.procs td[data-l]::before{content:attr(data-l) " ";color:var(--text2)}table.procs td.cmd{font-size:12px;cursor:pointer;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+table.procs td.cmd.open{display:block}}
 @media (max-width:600px){table.files .perm{display:none}table.files td.fname{min-width:9em;overflow-wrap:break-word}table.files .date{font-size:12px;white-space:normal;min-width:6.5em}}
 .badge{display:inline-block;font-size:12px;padding:1px 7px;border-radius:9px;background:var(--wash);color:var(--text2);white-space:nowrap}
 progress{width:100%;max-width:340px}
@@ -610,16 +619,20 @@ async function viewSystem(v) {
       } catch (e) { toast(`${name}: ${e.message}`); }
       await loadSvcs();
     });
-    svcBox.replaceChildren(el("div", {class: "scroll"}, el("table", null,
-      el("thead", null, el("tr", null, ["Service", "Running", "At boot", ""].map(h => el("th", {text: h})))),
+    svcBox.replaceChildren(el("div", {class: "scroll"}, el("table", {class: "stack svc"},
+      el("thead", null, el("tr", null, el("th", {text: "Service"}), el("th", {text: "Running"}), el("th", {text: "At boot"}), el("th", {class: "narrow-only"}), el("th"))),
       el("tbody", null, names.map(n => {
         const p = procd[n], inst = p && p.instances ? Object.values(p.instances) : null;
         const running = inst && inst.length ? inst.some(i => i.running) : null, en = enabled.has(n);
         const b = (label, a, cls) => { const x = el("button", {class: "small " + (cls || ""), text: label}); x.onclick = () => act(n, a, x); return x; };
+        // running: Restart and Stop; stopped: Start; not managed by procd (unknown): all three
+        const acts = running ? [b("Restart", "restart"), b("Stop", "stop")] : running == false ? [b("Start", "start")] :
+          [b("Start", "start"), b("Restart", "restart"), b("Stop", "stop")];
+        const run = () => running == null ? el("span", {class: "muted", text: "–"}) : state(running, running ? "Running" : "Stopped"), boot = en ? "Enabled" : "Disabled";
         return el("tr", null, el("td", {text: n}),
-          el("td", null, running == null ? el("span", {class: "muted", text: "–"}) : state(running, running ? "Running" : "Stopped")),
-          el("td", {text: en ? "Enabled" : "Disabled"}),
-          el("td", null, el("div", {class: "inline"}, b("Start", "start"), b("Restart", "restart"), b("Stop", "stop"), en ? b("Disable", "disable") : b("Enable", "enable"))));
+          el("td", {class: "wide"}, run()), el("td", {class: "wide", text: boot}),
+          el("td", {class: "st narrow-only"}, run(), el("span", {class: "muted", text: en ? "at boot" : "not at boot"})),
+          el("td", {class: "full"}, el("div", {class: "inline"}, acts, en ? b("Disable", "disable") : b("Enable", "enable"))));
       })))), el("p", {class: "hint", text: "“–” means a one-off boot script, or a service not managed by procd."}));
   };
   // Processes: BusyBox top, two readings 1 s apart (CPU % needs two); signals via procd's system.signal
@@ -654,14 +667,15 @@ async function viewSystem(v) {
     const sh = (label, key) => el("button", {class: "sort", "aria-pressed": String(sortBy == key), text: label + (sortBy == key ? (key == "pid" ? " ↑" : " ↓") : ""),
       onclick: () => { sortBy = key; showProcs(); }});
     procBox.replaceChildren(el("p", {class: "hint", style: "margin:0 0 8px", text: `${list.length} of ${procs.length} processes · Memory: ${procMem}`}),
-      el("div", {class: "scroll"}, el("table", null,
+      el("div", {class: "scroll"}, el("table", {class: "stack procs"},
         el("thead", null, el("tr", null, el("th", {class: "num"}, sh("PID", "pid")), el("th", {text: "User"}), el("th", {class: "num"}, sh("CPU", "cpu")),
           el("th", {class: "num"}, sh("Memory", "mem")), el("th", {text: "Command"}), el("th"))),
         el("tbody", null, list.map(p => {
           const b = (label, sig) => { const x = el("button", {class: "small" + (sig == 9 ? " danger" : ""), text: label}); x.onclick = () => signal(p, sig, label); return x; };
-          return el("tr", null, el("td", {class: "num", text: p.pid}), el("td", {text: p.user}), el("td", {class: "num", text: p.cpu + "%"}),
-            el("td", {class: "num", text: `${p.vsz} (${p.mem}%)`}), el("td", {class: "cmd mono", text: p.cmd}),
-            el("td", null, p.pid == 1 ? null : el("div", {class: "inline", style: "flex-wrap:nowrap"}, b("Hang up", 1), b("Terminate", 15), b("Kill", 9))));
+          const cmd = el("td", {class: "cmd mono full", text: p.cmd, title: p.cmd}); cmd.onclick = () => cmd.classList.toggle("open");
+          return el("tr", null, el("td", {class: "num", "data-l": "PID", text: p.pid}), el("td", {text: p.user}), el("td", {class: "num", "data-l": "CPU", text: p.cpu + "%"}),
+            el("td", {class: "num", "data-l": "Mem", text: `${p.vsz} (${p.mem}%)`}), cmd,
+            el("td", {class: "full"}, p.pid == 1 ? null : el("div", {class: "inline"}, b("Hang up", 1), b("Terminate", 15), b("Kill", 9))));
         })))));
   };
   pfilt.oninput = showProcs; kthreads.onchange = showProcs;
