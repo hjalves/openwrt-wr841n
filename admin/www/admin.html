@@ -1018,7 +1018,7 @@ async function viewAlerts(v) {
     btn.onclick = () => { inp.hidden = false; btn.hidden = true; inp.focus(); };
     return {inp, node: el("div", {class: "inline"}, el("span", {class: "mono", text: cur ? cur.slice(0, 4) + "…" : "not set"}), btn, inp)};
   };
-  const topic = secret(c.topic, "topic"), token = secret(c.token, "token");
+  const topic = el("input", {type: "text", value: c.topic || "", autocomplete: "off", spellcheck: "false", autocapitalize: "off", placeholder: "a long random name"}), token = secret(c.token, "token");
   const err1 = el("p", {class: "err", hidden: true}), save1 = el("button", {class: "primary", text: "Save"});
   // Rules
   const box = (opt, def) => el("input", {type: "checkbox", checked: (c[opt] ?? def) == "1"});
@@ -1043,11 +1043,12 @@ async function viewAlerts(v) {
   save(save1, err1, set => {
     if (!/^https?:\/\/[^\s/]+(\/\S*)?$/.test(server.value)) throw new Error("The server must be an http:// or https:// address.");
     if (!(+interval.value >= 10 && +interval.value <= 3600)) throw new Error("Check every 10 to 3600 seconds.");
-    if (!topic.inp.hidden && !/^[A-Za-z0-9_-]{1,64}$/.test(topic.inp.value)) throw new Error("Topics are letters, digits, - and _ (up to 64).");
-    if (!topic.inp.hidden && topic.inp.value.length < 16 && !confirm("A short topic is easy to guess: anyone who knows it can read the alerts. Use it anyway?")) throw new Error("Not saved.");
+    topic.value = topic.value.trim();
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(topic.value)) throw new Error(topic.value ? "Topics are letters, digits, - and _ (up to 64)." : "Set a topic: alertd doesn't run without one.");
+    if (topic.value != (c.topic || "") && topic.value.length < 16 && !confirm("A short topic is easy to guess: anyone who knows it can read the alerts. Use it anyway?")) throw new Error("Not saved.");
     if (!token.inp.hidden && token.inp.value && !/^[\x21-\x7e]+$/.test(token.inp.value)) throw new Error("The token has unusual characters.");
     set(S, "server", server.value, c.server); set(S, "prefix", prefix.value.trim() || "Router", c.prefix); set(S, "interval", String(+interval.value), c.interval);
-    if (!topic.inp.hidden) set(S, "topic", topic.inp.value, c.topic);
+    set(S, "topic", topic.value, c.topic);
     if (!token.inp.hidden) set(S, "token", token.inp.value, c.token);
   });
   save(save2, err2, set => {
@@ -1070,7 +1071,7 @@ async function viewAlerts(v) {
     pair(card("Alerts", el("p", {class: "hint", text: "Push notifications to a phone through ntfy (alertd)."}), statusBox, el("div", {class: "btns"}, test)),
       card("Delivery",
         field("Server", server, "https://ntfy.sh, or a self-hosted ntfy (http:// is fine on the LAN)."),
-        field("Topic", topic.node, "Secret: anyone who knows it can read the alerts. Subscribe to it in the ntfy app."),
+        field("Topic", topic, "Secret: anyone who knows it can read the alerts. Subscribe to it in the ntfy app."),
         field("Access token", token.node, "Optional (tk_…). Leave the new field empty to remove it."),
         field("Title prefix", prefix), field("Check every", mins(interval, "seconds")),
         err1, el("div", {class: "btns"}, save1))),
