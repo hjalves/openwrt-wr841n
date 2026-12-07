@@ -6,7 +6,7 @@ alertd watches what the router's daemons already collect and sends push notifica
 
 | | |
 |---|---|
-| Binary | `alertd`, 128 KiB stripped (131,188 bytes), mostly BearSSL (linked statically). Links only to the router's `libubus`, `libubox`, uClibc and `libgcc_s` |
+| Binary | `alertd`, 129 KiB stripped (132,052 bytes), mostly BearSSL (linked statically). Links only to the router's `libubus`, `libubox`, uClibc and `libgcc_s` |
 | RAM on the router | about 800 KB resident; available memory dropped by about 260 KB when it started. Each send forks a child for a few seconds |
 | A send | 2.6 s from the router to ntfy.sh (DNS, TLS 1.2, request and answer) |
 | Flash | the binary, an init script and `/etc/config/alertd`; nothing written at run time (state lives in RAM) |
@@ -20,7 +20,7 @@ weather ────────┤
 
 ## How it works
 
-1. **Polling:** every `interval` (60 s), asynchronous ubus calls to `huawei.traffic` (`latest`, `status`), `lanwatch` (`status`, and `devices` when its counts change or every 5 minutes) and `weather` (`latest`, `status`), each aborted after 2 s, plus `/proc/meminfo`. A daemon that doesn't answer only turns its rules off, with one log line ("… isn't answering"), and one when it's back. The object IDs are looked up once and cached.
+1. **Polling:** every `interval` (60 s), asynchronous ubus calls to `huawei.traffic` (`latest`, `status`), `lanwatch` (`status`, and `devices` when its counts change or every 5 minutes) and `weather` (`latest`, `status`), each aborted after 2 s, plus `/proc/meminfo` and the free space on `/overlay` (`statvfs`). A daemon that doesn't answer only turns its rules off, with one log line ("… isn't answering"), and one when it's back. The object IDs are looked up once and cached.
 2. **Rules:** each is a small state machine: ok → pending (the condition holds, waiting out its duration) → firing (problem message queued) → resolved (resolution message queued, back to ok), with a 30-minute cooldown after resolving (not for the internet rule). Every message carries the time of the event, since it may arrive later.
 3. **Queue:** up to 16 messages in RAM. When it's full the oldest is dropped, and the next message delivered says "(N earlier alerts dropped)". If a rule's problem message is still unsent when it resolves, both become one message, e.g. "Internet back. Down 20:07–20:08 (1 min): no internet (pings failed)".
 4. **Sending:** one message at a time, by a forked child (DNS, TCP, TLS and the request can't block the event loop or ubus), within 30 s. It reports back through a pipe. A 2xx answer means delivered; a 4xx other than 429 means the server rejects it, so the message is dropped (and logged); anything else is retried after 30 s, doubling to 10 minutes, and at once when the internet rule resolves.
@@ -41,6 +41,7 @@ Defaults in brackets; each can be turned off in `/etc/config/alertd`.
 | `weather_silent` [on, 30 min] | the station's last upload is older than that | "Weather station silent since 14:02" / "Weather station back" |
 | `frost`, `gust`, `rain` [off] | `temp ≤ frost_below`, `gust ≥ gust_above`, `rain_rate ≥ rain_above`, in weatherd's units (0.1 °C, 0.1 m/s, 0.1 mm/h); clears one unit beyond; 1 h cooldown; no "over" message | "Frost warning: 1.5 °C outside", "Strong wind: gusts of 72 km/h", "Heavy rain: 12.0 mm/h" |
 | `low_memory` [on, 5 min] | `MemAvailable` below `low_memory_kb` (3072) | "Router low on memory: 2.1 MB available" / "Router memory back to normal" |
+| `low_flash` [on, 2 min] | free space on the writable flash (`/overlay`) below `low_flash_kb` (200); clears at 50% above it. The overlay fills in jumps (installs, copied files), not slowly, so the hold is a fixed 2 minutes. When it's full, `uci commit` fails, so settings no longer save | "Router flash nearly full: 180 KB free of 1.1 MB. Settings may fail to save." / "Router flash space back to normal (688 KB free of 1.1 MB)" |
 | `boot` [on] | at start, the router has been up less than 10 minutes | "Router restarted at 14:02 (up 2 min)" |
 
 Device names come from the LAN and are untrusted: they're cleaned to valid UTF-8 without control characters, and JSON-escaped.
@@ -130,3 +131,5 @@ The Makefile reuses `gemgate/bearssl` and gemgate's MIPS build of it. `make nati
 | 20:34:42 | delivered at once, despite the 2-minute backoff: "Internet back. Down 20:29–20:34 (5 min): no internet (pings failed)" |
 
 No "degraded" alert followed. Not reproduced on the router: the Huawei itself disappearing ("Huawei router not answering"), tested natively.
+
+**Low flash on the router:** with `low_flash_kb 300`, a 450 KB random file written to the overlay (free space 684 → 272 KB): pending at the next check, firing 2 minutes later, delivered (200). The file deleted: resolved at the next check (688 KB free), delivered. A first try with 400 KB left exactly 300 KB free, which isn't below the threshold, so nothing fired, as intended.

@@ -52,7 +52,8 @@ tr:last-child td{border-bottom:0}
 .row{display:grid;grid-template-columns:150px 1fr;gap:6px 16px;align-items:start;margin-bottom:12px}
 .row>label,.row>.lbl{padding-top:7px;color:var(--text2);font-size:14px}
 @media (max-width:600px){.row{grid-template-columns:1fr}.row>label,.row>.lbl{padding-top:0}}
-input[type=text],input[type=password],select{font:inherit;color:inherit;background:var(--page);border:1px solid var(--border);border-radius:8px;padding:6px 10px;width:100%;max-width:340px}
+input[type=text],input[type=password],input[type=number],select{font:inherit;color:inherit;background:var(--page);border:1px solid var(--border);border-radius:8px;padding:6px 10px;width:100%;max-width:340px}
+input[type=number]{width:6.5em;text-align:right}
 input:focus-visible,select:focus-visible,button:focus-visible,a:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
 input[aria-invalid=true]{border-color:var(--bad)}
 .check{display:flex;gap:8px;align-items:center;padding-top:6px}
@@ -89,7 +90,7 @@ dialog p{margin:0 0 10px}
     <div class="acts"><a href="/">Home</a><button class="link" id="logout" hidden>Log out</button></div>
   </div>
   <nav id="tabs" aria-label="Sections" hidden>
-    <a href="#status">Status</a><a href="#wifi">Wi-Fi</a><a href="#network">Network</a><a href="#system">System</a><a href="#files">Files</a><a href="#maintenance">Backup<span class="wide"> &amp; firmware</span></a>
+    <a href="#status">Status</a><a href="#wifi">Wi-Fi</a><a href="#network">Network</a><a href="#system">System</a><a href="#alerts">Alerts</a><a href="#files">Files</a><a href="#maintenance">Backup<span class="wide"> &amp; firmware</span></a>
   </nav>
 </header>
 <main id="view"></main>
@@ -956,7 +957,124 @@ async function viewFiles(v) {
 }
 
 /* ---------- routing ---------- */
-const VIEWS = {status: viewStatus, wifi: viewWifi, network: viewNetwork, system: viewSystem, files: viewFiles, maintenance: viewMaintenance};
+/* ---------- Alerts (alertd) ---------- */
+const RULE_NAMES = {internet: "Internet down", degraded: "Internet degraded", network_type: "Not on LTE", signal: "Weak signal",
+  weather_silent: "Weather station silent", frost: "Frost", gust: "Strong wind", rain: "Heavy rain", low_memory: "Low memory", low_flash: "Low flash space"};
+const fmtWhen = t => t ? new Date(t * 1000).toLocaleString(undefined, {dateStyle: "short", timeStyle: "short"}) : "";
+async function viewAlerts(v) {
+  const [conf, st] = await Promise.all([call("uci", "get", {config: "alertd"}).catch(() => null),
+    call("alertd", "status").catch(() => null)]);
+  if (!conf) { v.append(card("Alerts", el("p", {class: "hint", text: "alertd isn't installed on this device."}))); return; }
+  const c = Object.values(conf.values || {}).find(x => x[".type"] == "alertd") || {}, S = c[".name"] || "main";
+  // Status, refreshed every 15 s
+  const statusBox = el("div");
+  const showStatus = s => {
+    if (!s) { statusBox.replaceChildren(el("p", null, state(false, "Not running")),
+      el("p", {class: "hint", text: c.topic ? "Start it under System → Services (alertd)." : "Set a topic below; it starts once one is set."})); return; }
+    const src = Object.entries(s.sources || {});
+    statusBox.replaceChildren(
+      kv([["Running", state(true, "Yes")],
+          ["Sources", src.map(([k, on]) => [state(on, k), " "])],
+          ["Sent", `${s.sends_ok} ok, ${s.sends_failed} failed`],
+          ["Last send", s.last_send ? `${fmtWhen(s.last_send)}: ${s.last_result}` : "none yet"],
+          ["Retry in", s.retry_delay ? `${s.retry_delay} s` : null],
+          ["Queue", s.queue.length ? s.queue.map(q => el("div", {text: `${fmtWhen(q.time)} ${q.title}${q.sending ? " (sending)" : ""}`})) :
+            `empty${s.dropped ? `, ${s.dropped} dropped` : ""}`]]),
+      el("div", {class: "scroll"}, el("table", null,
+        el("thead", null, el("tr", null, ["Rule", "State", "Since"].map(h => el("th", {text: h})))),
+        el("tbody", null, s.rules.map(r => el("tr", null,
+          el("td", {text: RULE_NAMES[r.id] || r.id}),
+          el("td", null, el("span", {class: "dot " + (r.state == "firing" ? "off" : r.state == "ok" ? "on" : "")}), r.state, r.detail ? el("span", {class: "muted", text: " · " + r.detail}) : null),
+          el("td", {text: r.since ? fmtWhen(r.since) : ""})))))));
+  };
+  showStatus(st);
+  every(15000, async () => showStatus(await call("alertd", "status").catch(() => null)));
+  const test = el("button", {text: "Send test notification", disabled: !st});
+  test.onclick = () => busy(test, async () => {
+    try { await call("alertd", "test"); toast("Queued; it should arrive in a few seconds."); setTimeout(async () => showStatus(await call("alertd", "status").catch(() => null)), 5000); }
+    catch (e) { toast(e.message); }
+  });
+  // Delivery
+  const server = el("input", {type: "text", value: c.server || "https://ntfy.sh", spellcheck: "false"});
+  const prefix = el("input", {type: "text", value: c.prefix || "Router", maxlength: 40});
+  const interval = el("input", {type: "number", min: 10, max: 3600, value: c.interval || 60});
+  const secret = (cur, what) => {   // shown masked; "Change" opens an empty field
+    const inp = el("input", {type: "password", autocomplete: "off", spellcheck: "false", hidden: true, placeholder: `new ${what}`});
+    const btn = el("button", {type: "button", class: "small", text: cur ? "Change" : "Set"});
+    btn.onclick = () => { inp.hidden = false; btn.hidden = true; inp.focus(); };
+    return {inp, node: el("div", {class: "inline"}, el("span", {class: "mono", text: cur ? cur.slice(0, 4) + "…" : "not set"}), btn, inp)};
+  };
+  const topic = secret(c.topic, "topic"), token = secret(c.token, "token");
+  const err1 = el("p", {class: "err", hidden: true}), save1 = el("button", {class: "primary", text: "Save"});
+  // Rules
+  const box = (opt, def) => el("input", {type: "checkbox", checked: (c[opt] ?? def) == "1"});
+  const num = (opt, def, attrs = {}) => el("input", {type: "number", min: 0, value: c[opt] ?? def, ...attrs});
+  const scaled = (opt, k, step) => el("input", {type: "number", step, value: c[opt] ? +(c[opt] * k).toFixed(step < 1 ? 1 : 0) : ""});
+  const R = {internet: box("internet", "1"), internet_minutes: num("internet_minutes", 3), degraded: box("degraded", "1"),
+    network_type: box("network_type", "1"), network_type_minutes: num("network_type_minutes", 10),
+    public_ip: box("public_ip", "1"), new_device: box("new_device", "1"), new_device_private: box("new_device_private", "0"),
+    boot: box("boot", "1"), weather_silent_minutes: num("weather_silent_minutes", 30),
+    frost: scaled("frost_below", 0.1, 0.5), gust: scaled("gust_above", 0.36, 1), rain: scaled("rain_above", 0.1, 0.5),
+    rsrp_below: el("input", {type: "number", max: 0, value: c.rsrp_below ?? ""}), sinr_below: el("input", {type: "number", value: c.sinr_below ?? ""}),
+    signal_minutes: num("signal_minutes", 30), low_memory_kb: num("low_memory_kb", 3072, {step: 256}), low_memory_minutes: num("low_memory_minutes", 5),
+    low_flash_kb: num("low_flash_kb", 200, {step: 50})};
+  const err2 = el("p", {class: "err", hidden: true}), save2 = el("button", {class: "primary", text: "Save"});
+  const mins = (inp, unit = "minutes") => el("div", {class: "inline"}, inp, el("span", {class: "muted", text: unit}));
+  const save = (btn, err, fill) => btn.onclick = () => busy(btn, async () => {
+    err.hidden = true;
+    const {ops, set} = differ("alertd");
+    try { fill(set); } catch (e) { err.textContent = e.message; err.hidden = false; return; }
+    try { if (await applyOps(ops, false)) setTimeout(route, 2500); } catch (e) { err.textContent = e.message; err.hidden = false; }
+  });
+  save(save1, err1, set => {
+    if (!/^https?:\/\/[^\s/]+(\/\S*)?$/.test(server.value)) throw new Error("The server must be an http:// or https:// address.");
+    if (!(+interval.value >= 10 && +interval.value <= 3600)) throw new Error("Check every 10 to 3600 seconds.");
+    if (!topic.inp.hidden && !/^[A-Za-z0-9_-]{1,64}$/.test(topic.inp.value)) throw new Error("Topics are letters, digits, - and _ (up to 64).");
+    if (!topic.inp.hidden && topic.inp.value.length < 16 && !confirm("A short topic is easy to guess: anyone who knows it can read the alerts. Use it anyway?")) throw new Error("Not saved.");
+    if (!token.inp.hidden && token.inp.value && !/^[\x21-\x7e]+$/.test(token.inp.value)) throw new Error("The token has unusual characters.");
+    set(S, "server", server.value, c.server); set(S, "prefix", prefix.value.trim() || "Router", c.prefix); set(S, "interval", String(+interval.value), c.interval);
+    if (!topic.inp.hidden) set(S, "topic", topic.inp.value, c.topic);
+    if (!token.inp.hidden) set(S, "token", token.inp.value, c.token);
+  });
+  save(save2, err2, set => {
+    const int = (inp, what, min = 0) => { if (inp.value === "") return ""; const n = +inp.value; if (!Number.isInteger(n) || n < min) throw new Error(`${what}: a whole number, ${min} or more.`); return String(n); };
+    for (const o of ["internet", "degraded", "network_type", "public_ip", "new_device", "new_device_private", "boot"]) set(S, o, R[o].checked ? "1" : "0", c[o]);
+    set(S, "internet_minutes", int(R.internet_minutes, "Internet down after", 1), c.internet_minutes);
+    set(S, "network_type_minutes", int(R.network_type_minutes, "Not on LTE after", 1), c.network_type_minutes);
+    set(S, "weather_silent_minutes", int(R.weather_silent_minutes, "Weather station silent after"), c.weather_silent_minutes);
+    const sc = (inp, k) => inp.value === "" ? "" : String(Math.round(+inp.value / k));
+    set(S, "frost_below", sc(R.frost, 0.1), c.frost_below); set(S, "gust_above", sc(R.gust, 0.36), c.gust_above); set(S, "rain_above", sc(R.rain, 0.1), c.rain_above);
+    const sig = (inp, what) => { if (inp.value === "") return ""; if (!Number.isInteger(+inp.value)) throw new Error(`${what}: a whole number.`); return String(+inp.value); };
+    set(S, "rsrp_below", sig(R.rsrp_below, "RSRP"), c.rsrp_below); set(S, "sinr_below", sig(R.sinr_below, "SINR"), c.sinr_below);
+    set(S, "signal_minutes", int(R.signal_minutes, "Signal average", 5), c.signal_minutes);
+    set(S, "low_memory_kb", int(R.low_memory_kb, "Low memory"), c.low_memory_kb); set(S, "low_memory_minutes", int(R.low_memory_minutes, "Low memory for", 1), c.low_memory_minutes);
+    set(S, "low_flash_kb", int(R.low_flash_kb, "Low flash space"), c.low_flash_kb);
+  });
+  const chk = (inp, text) => el("label", {class: "check"}, inp, text);
+  const line = (...kids) => el("div", {class: "inline", style: "margin-top:4px"}, kids);
+  v.append(
+    pair(card("Alerts", el("p", {class: "hint", text: "Push notifications to a phone through ntfy (alertd)."}), statusBox, el("div", {class: "btns"}, test)),
+      card("Delivery",
+        field("Server", server, "https://ntfy.sh, or a self-hosted ntfy (http:// is fine on the LAN)."),
+        field("Topic", topic.node, "Secret: anyone who knows it can read the alerts. Subscribe to it in the ntfy app."),
+        field("Access token", token.node, "Optional (tk_…). Leave the new field empty to remove it."),
+        field("Title prefix", prefix), field("Check every", mins(interval, "seconds")),
+        err1, el("div", {class: "btns"}, save1))),
+    card("Rules",
+      el("p", {class: "hint", text: "Saving restarts alertd: its queue and rule states start over. Empty or 0 turns a threshold off."}),
+      field("Internet", el("div", null, line(chk(R.internet, "Down for"), R.internet_minutes, "min"), chk(R.degraded, "Degraded (loss or slow)"))),
+      field("LTE", line(chk(R.network_type, "Not on LTE for"), R.network_type_minutes, "min")),
+      field("Weak signal", el("div", null, line("RSRP below", R.rsrp_below, "dBm"), line("or SINR below", R.sinr_below, "dB"), line("averaged over", R.signal_minutes, "min"))),
+      field("Events", el("div", null, chk(R.public_ip, "Public IP changes"), chk(R.new_device, "New device on the LAN"),
+        chk(R.new_device_private, "Include devices with private (random) MACs"), chk(R.boot, "Device restarted"))),
+      field("Weather station", line("Silent for", R.weather_silent_minutes, "min (0 = off)")),
+      field("Weather", el("div", null, line("Frost at", R.frost, "°C"), line("Gusts from", R.gust, "km/h"), line("Rain from", R.rain, "mm/h"))),
+      field("Low memory", line("Below", R.low_memory_kb, "KB for", R.low_memory_minutes, "min (0 KB = off)")),
+      field("Flash space", line("Below", R.low_flash_kb, "KB free (0 = off)")),
+      err2, el("div", {class: "btns"}, save2)));
+}
+
+const VIEWS = {status: viewStatus, wifi: viewWifi, network: viewNetwork, system: viewSystem, alerts: viewAlerts, files: viewFiles, maintenance: viewMaintenance};
 let routeSeq = 0;
 async function route() {
   const tab = location.hash.slice(1).split("/")[0];    // "#files/etc/config": tab "files"

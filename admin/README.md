@@ -20,6 +20,7 @@ A single-page admin interface at **http://192.168.0.254/admin.html**, linked fro
 | **Network** | LAN address, netmask, gateway, DNS servers. Shows whether the DHCP server is on, and what the LAN is using right now (address, gateway, DNS, bridge ports, MAC). |
 | **System** | Hostname; time zone (the POSIX TZ string the router needs is worked out from it, not shown); root password; services (start, stop, restart, enable or disable at boot); processes; the system log with a filter, shown scrolled to its newest lines; restart. |
 | | **Processes**, like LuCI's: PID, user, CPU, memory and full command line, sortable by CPU, memory or PID, with a filter and optional kernel threads. CPU comes from BusyBox `top -b -n 2 -d 1` (the second reading; a single one always shows 0%). Hang up, Terminate and Kill send SIGHUP, SIGTERM or SIGKILL through procd's `system signal`, after a confirmation that warns specially for `procd`, `ubusd`, `rpcd`, `netifd` and `uhttpd`. |
+| **Alerts** | Push notifications through [alertd](../alertd/README.md). **Status** (every 15 s): whether alertd runs, which sources it reads, sends ok and failed, the last send's result, the queue, and each rule's state with its detail and since when; a **Send test notification** button (`alertd test`). **Delivery:** server, title prefix and check interval; the topic and access token are shown only as their first 4 characters, and "Change" opens an empty field for a new one (a topic under 16 characters asks for confirmation, since anyone who knows it can read the alerts). **Rules:** each rule's switch and duration, the signal thresholds (dBm, dB) the weather thresholds in °C, km/h and mm/h, and the flash-space threshold in KB, the weather ones converted to and from weatherd's 0.1-unit values (km/h is stored as 0.1 m/s and shown rounded to whole km/h). Saving goes through `admin-apply`, so procd restarts alertd, which resets its queue and rule states. |
 | **Files** | Read-only file browser (`#files/<path>`, so Back and bookmarks work): clickable path, a path box, and per folder name, size, date, permissions and link targets. Badges mark entries that are **changed** or **added** compared with the firmware image (from `/overlay/upper` and `/rom`). Links are followed when clicked. Text files up to 256 KB are shown inline; every regular file can be downloaded. Nothing is changed. |
 | **Backup & firmware** | Download a settings backup; restore one; firmware upgrade (upload with progress, the router's own image check, size and MD5, keep settings or not); factory reset. |
 
@@ -105,6 +106,11 @@ Restarting rpcd logs out open LuCI sessions.
 
 Run against the real router, in headless Chromium (desktop, and a phone in dark mode). There were no script errors, and nothing overflowed on the phone.
 
+- **Alerts tab (2026-12-07),** in headless Chromium against the router:
+  - **Status:** all the rules "ok", all three sources up; "Send test notification" was delivered (last send "OK 200"), and the status refreshed with it.
+  - **Saving:** frost 2 °C and gusts 60 km/h saved as `frost_below 20` and `gust_above 167`, with nothing left uncommitted; alertd restarted with a new PID; the page reloaded showing 2 and 60. Clearing both deleted the options, and `/etc/config/alertd` ended identical to before.
+  - **Refused:** a fractional RSRP ("RSRP: a whole number."); a 5-character topic asks first and isn't saved when declined.
+  - **Layout:** desktop, and a phone in dark mode, without sideways scrolling; no script errors.
 - **Files tab (2026-11-24),** in headless Chromium against the router:
   - **Browsing:** folders by click, path box and Back.
   - **Badges:** in `/etc/config`, `network`, `wireless`, `tvremote` and `weatherd` show as "added", the rest of the edited configs as "changed".
@@ -116,7 +122,7 @@ Run against the real router, in headless Chromium (desktop, and a phone in dark 
 - **Log scrolled to the end (fixed 2026-11-24):** the page attaches a tab only when all its data is in, and the System tab waits for `top`, which samples for a second. The log used to wait at most about 2 seconds (120 animation frames) to appear before scrolling, so a slower load left it at the top. Now the box is marked and scrolled right after the tab is attached. Checked in headless Chromium with the `top` call delayed by 4 s, so the tab took 5.4 s: the previous page showed the log at the top, the fixed one at the bottom; still at the bottom after filtering and Refresh.
 - **WDS toggle (2026-11-24):** shown checked to match the router's `wds=1`. In headless Chromium with saving stubbed out: unchanged → no change; unticked → only `wds=0`; ticked again → no change. The router's settings weren't touched.
 - **Login:** a wrong password is refused. Cancel and Esc on the login dialog lead back to the home page (checked 2026-11-19 in headless Chromium, no script errors). An expired session (destroyed on the router mid-use) brings up the login, then the interrupted action finishes.
-- **All five tabs load with real data.** The Wi-Fi clients are named from lanwatch.
+- **All the tabs load with real data.** The Wi-Fi clients are named from lanwatch.
 - **`admin-apply` on the router, through ubus, on a throwaway config:**
   - **Values:** spaces and quotes in values are kept, and list changes work.
   - **Keep:** a kept change stays.

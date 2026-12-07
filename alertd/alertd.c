@@ -40,6 +40,7 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/wait.h>
 
 #include <libubox/blobmsg.h>
@@ -79,6 +80,7 @@ static struct opt opts[] = {
 	{ "frost_below", 0, false }, { "gust_above", 0, false }, { "rain_above", 0, false },
 	{ "rsrp_below", 0, false }, { "sinr_below", 0, false }, { "signal_minutes", 30, true },
 	{ "low_memory_kb", 3072, true }, { "low_memory_minutes", 5, true },
+	{ "low_flash_kb", 200, true },
 	{ "boot", 1, true },
 };
 
@@ -732,6 +734,21 @@ static void read_meminfo(void)
 	fclose(f);
 }
 
+/* Free space on the writable flash (the JFFS2 overlay); -1 if there is none */
+#define FLASH_PATH "/overlay"
+static long flash_free_kb = -1, flash_total_kb = -1;
+
+static void read_flash(void)
+{
+	struct statvfs sv;
+
+	flash_free_kb = flash_total_kb = -1;
+	if (statvfs(FLASH_PATH, &sv) == 0 && sv.f_blocks) {
+		flash_free_kb = (long)((unsigned long long)sv.f_bavail * sv.f_frsize / 1024);
+		flash_total_kb = (long)((unsigned long long)sv.f_blocks * sv.f_frsize / 1024);
+	}
+}
+
 static long read_uptime(void)
 {
 	FILE *f = fopen("/proc/uptime", "r");
@@ -988,6 +1005,7 @@ static void poll_start(struct uloop_timeout *t)
 	polling = true;
 	calls_pending = 1;   /* held until all calls are started */
 	read_meminfo();
+	read_flash();
 	call_start(C_TR_LATEST, OBJ_TRAFFIC, "latest", parse_traffic_latest);
 	call_start(C_TR_STATUS, OBJ_TRAFFIC, "status", parse_traffic_status);
 	call_start(C_LW_STATUS, OBJ_LANWATCH, "status", parse_lanwatch_status);
@@ -1051,12 +1069,13 @@ struct rule {
 	char detail[160];       /* what the problem is, for the messages */
 };
 
-enum { RU_INTERNET, RU_DEGRADED, RU_NETTYPE, RU_SIGNAL, RU_WEATHER, RU_FROST, RU_GUST, RU_RAIN, RU_MEMORY, RU_N };
+enum { RU_INTERNET, RU_DEGRADED, RU_NETTYPE, RU_SIGNAL, RU_WEATHER, RU_FROST, RU_GUST, RU_RAIN, RU_MEMORY, RU_FLASH, RU_N };
 static struct rule rules[RU_N] = {
 	[RU_INTERNET] = { .id = "internet" },  [RU_DEGRADED] = { .id = "degraded" },
 	[RU_NETTYPE] = { .id = "network_type" }, [RU_SIGNAL] = { .id = "signal" },
 	[RU_WEATHER] = { .id = "weather_silent" }, [RU_FROST] = { .id = "frost" },
 	[RU_GUST] = { .id = "gust" }, [RU_RAIN] = { .id = "rain" }, [RU_MEMORY] = { .id = "low_memory" },
+	[RU_FLASH] = { .id = "low_flash" },
 };
 
 /* Messages for each rule's transitions */
@@ -1388,6 +1407,17 @@ static void evaluate(time_t now)
 		snprintf(ru->detail, sizeof(ru->detail), "%.1f MB available", mem_available_kb / 1024.0);
 		rule_step(RU_MEMORY, mem_available_kb < opt_val("low_memory_kb"), now, now);
 	}
+
+	/* low flash: it fills in jumps (installs, copies), so a short hold; clears 50% above */
+	if (opt_set("low_flash_kb") && opt_val("low_flash_kb") > 0 && flash_free_kb >= 0) {
+		struct rule *ru = &rules[RU_FLASH];
+		long lim = opt_val("low_flash_kb");
+
+		ru->hold = 2 * 60;
+		ru->cooldown = COOLDOWN;
+		snprintf(ru->detail, sizeof(ru->detail), "%ld KB free of %.1f MB", flash_free_kb, flash_total_kb / 1024.0);
+		rule_step(RU_FLASH, hyst(ru->state == RS_FIRING, flash_free_kb < lim, flash_free_kb >= lim + lim / 2), now, now);
+	}
 	(void)b;
 }
 
@@ -1433,6 +1463,11 @@ static void fire_msg(int r, time_t now)
 		m->start = ru->since;
 		msg_set(m, "Low memory", "Router low on memory: %s", ru->detail);
 		break;
+	case RU_FLASH:
+		m = queue_add(ru->id, MSG_PROBLEM, ru->since, 4, "warning");
+		m->start = ru->since;
+		msg_set(m, "Flash nearly full", "Router flash nearly full: %s. Settings may fail to save.", ru->detail);
+		break;
 	}
 }
 
@@ -1476,6 +1511,9 @@ static void resolve_msg(int r, time_t now)
 		break;
 	case RU_MEMORY:
 		msg_set(m, "Memory", "Router memory back to normal (%s)", ru->detail);
+		break;
+	case RU_FLASH:
+		msg_set(m, "Flash", "Router flash space back to normal (%s)", ru->detail);
 		break;
 	}
 }
