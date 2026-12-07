@@ -38,3 +38,5 @@ rm -f $FAILED
 kill -9 "$pid" 2>/dev/null
 sleep 1
 /etc/init.d/uhttpd restart
+# tell the phone, through alertd (alertd/), if it's running
+ubus call alertd send '{"title":"uhttpd","message":"uhttpd hung; restarted by the watchdog"}' >/dev/null 2>&1

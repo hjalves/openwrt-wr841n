@@ -10,7 +10,8 @@ Custom firmware, software and notes for a TP-Link TL-WR841N v9 running OpenWrt 1
 | [`www/`](www/README.md) | Landing page for the router (`http://192.168.0.254/`), linking to the admin page, the dashboard and the device list |
 | [`firmware/`](firmware/README.md) | LuCI-free firmware image for this router (Image Builder): no LuCI/Lua, IPv6, PPP or dnsmasq; our programs built in; 1088 KiB writable flash instead of 576 KiB. **Running on the router since 2026-11-16** |
 | [`admin/`](admin/README.md) | Admin page without Lua (`admin.html`): status, Wi-Fi, LAN, system, services, log, backup, firmware. Talks only to `/ubus`; meant to replace LuCI in a LuCI-free firmware |
-| [`rtty/`](rtty/README.md) | rtty remote-terminal client built for the router (no TLS, 35 KiB on flash), kept for later; not installed |
+| [`rtty/`](rtty/README.md) | rtty remote-terminal client (no TLS), restricted to the terminal and SSH; installed on the router (and, as a Debian package, on the Raspberry Pi), connected to [rtterm](https://github.com/hjalves/rtterm) on atom |
+| [`alertd/`](alertd/README.md) | Push alerts to a phone through ntfy: internet down/back, degraded, 3G, public IP, new devices, weather station silent, low memory, restarts. TLS by BearSSL with real certificate checks; not installed yet |
 | [`lanwatch/`](lanwatch/README.md) | Lists the devices on the LAN (names, makers, first/last seen, new devices highlighted): `devices.html` |
 | [`weatherd/`](weatherd/README.md) | Receives the weather station's uploads on the LAN (no internet needed) and keeps their history: `weather.html` |
 | [`tvremote/`](tvremote/README.md) | Samsung TV remote control: power on by Wake-on-LAN, keys and power off over the TV's WebSocket; `remote.html` |
