@@ -27,7 +27,7 @@ start_service() {
 	[ -n "$device" ] || device="br-$interface"
 
 	procd_open_instance
-	procd_set_param command "$PROG" -i "$device" -w "$wifi" -t "$sweep" -f "$state_file" \
+	procd_set_param command "$PROG" -i "$device" -w "$wifi" -t "$sweep" -f "$state_file" -P /tmp/lanwatch-presence.dat \
 		-x "$expire_days" -y "$expire_private_days"
 	if [ -n "$huawei_host" ]; then
 		procd_append_param command -H "$huawei_host" -U "$huawei_user" -E "$huawei_every"

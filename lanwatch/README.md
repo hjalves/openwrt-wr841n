@@ -4,12 +4,12 @@ A small "Fing"-like service for the OpenWrt access point. It lists every device 
 
 | | |
 |---|---|
-| Daemon | `lanwatch`, 36 KiB stripped (36,708 bytes; the Huawei lease reader added about 6.6 KB of code) |
+| Daemon | `lanwatch`, 38 KiB stripped (38,532 bytes; the Huawei lease reader added about 6.6 KB of code, presence about 1.8 KB) |
 | Links to | only libraries already on the router: `libubus`, `libubox`, `libiwinfo`, `libgcc_s`, uClibc |
 | Vendor table | `/usr/share/lanwatch/oui.bin`, 29 KB |
-| Page | `/www/devices.html`, about 12 KB |
+| Page | `/www/devices.html`, about 19 KB, with the presence timeline |
 | Flash used | about 28 KiB in total on install |
-| RAM | about 840 KiB RSS, mostly shared libraries. The device table itself is at most 35 KB (256 × 140 bytes) |
+| RAM | about 840 KiB RSS, mostly shared libraries. The device table itself is at most 35 KB (256 × 140 bytes); presence takes 36 KB more (2,048 periods and 256 open ones, 16 bytes each): 860 KiB RSS with it |
 | Installed | 2026-11-15, enabled at boot (`/etc/init.d/lanwatch`) |
 
 ## How it finds devices
@@ -100,18 +100,28 @@ It's a few KB (140 bytes per device), rewritten whole and atomically, so flash w
 
 The table holds up to **256 devices**. When full, the device seen longest ago is replaced, never the router's own entry. A flood of fake MAC addresses from a hostile machine on the LAN can push real devices out; they come back at the next sweep.
 
+## Presence (since 2026-12-07)
+
+When each device was online, for the timeline on the Devices page:
+- **Periods:** a device's current period starts at its first sighting after a gap. When it's next seen after a gap longer than the "online" window (two sweeps plus a minute, 11 minutes), the period from its start to the last sighting is closed. So the timeline and the online dot always agree, and the resolution is about the sweep interval (5 minutes). A phone that sleeps through more than 11 minutes shows a gap.
+- **Storage:** closed periods go into one ring shared by all devices, 2,048 entries, oldest overwritten first: more than a week for the ~30 devices here. RAM only. With `-P` (the init script uses `/tmp/lanwatch-presence.dat`) the ring and the open periods are written when lanwatch stops and read back when it starts, so a restart keeps them; a reboot loses them, like the other RAM histories. A forgotten device's open period is dropped. Nothing is recorded while the clock looks unset.
+- **`presence {since?, mac?}`:** per device (only devices still in the list), its periods as `[start, end]` pairs, oldest first, from `since` (default: the last 24 hours). The last pair is the current period: `end` is the last sighting, and the device is online if that is within `gap` seconds of `now`. Replies stop at about 36 KB (`"truncated": true`), for the 2015 uhttpd.
+
+The page draws one row per device with a bar per period, for 24 hours or 7 days; hovering or focusing a bar shows its length and times.
+
 ## ubus
 
 | Method | Returns |
 |---|---|
 | `devices` | `{"devices": [...]}`, as listed below |
 | `status` | interface, address, device / online / new counts, sweep interval and count, last sweep, frames seen, state file and last save |
+| `presence` | when each device was online (see Presence above); arguments `since` (Unix time) and `mac`, both optional |
 
 Each device in `devices` has:
 - **Always:** `mac`, `private_mac`, `first_seen`, `last_seen`, `online`, `new`, `seen_via`.
 - **When known:** `ip`, `name` and `name_source`, `vendor`, `info` and `info_source`, `wifi_signal`.
 
-An rpcd ACL allows **anonymous** read of these two methods, like the traffic data, so anyone on the LAN can see the list (which any LAN scanner app could find anyway). Nothing can be changed through it.
+An rpcd ACL allows **anonymous** read of these three methods, like the traffic data, so anyone on the LAN can see the list (which any LAN scanner app could find anyway). Nothing can be changed through it.
 
 ```sh
 ubus call lanwatch devices
@@ -172,6 +182,8 @@ rm -r /usr/sbin/lanwatch /usr/share/lanwatch /etc/init.d/lanwatch /etc/config/la
 ```
 
 ## Verification performed (2026-11-15)
+
+- **Presence (2026-12-07):** built natively and run on the VM's LAN interface with a 60-second sweep (a 3-minute gap): a device that answered at 22:10:09, then not until 22:14:09, got the period 22:10:09–22:10:09 closed and a new one opened, which grew to 22:17:09. Stopping wrote the file and starting read it back; a malformed `mac` is refused (invalid argument). On the router: 860 KiB RSS, the anonymous call answers once rpcd has been restarted (a reload didn't apply the new ACL), and the page, with a day and a week of sample periods injected into the reply, drew 9 rows and 44 bars on desktop and on a phone in dark mode, with tooltips and no sideways scrolling.
 
 - **Test bed:** two isolated network namespaces on the VM, with the daemon built with AddressSanitizer and UBSan, and a Python simulated LAN sending raw frames from 7 fake devices. All checks passed, three runs in a row:
   - iPhone via DHCP hostname (beating its mDNS name);

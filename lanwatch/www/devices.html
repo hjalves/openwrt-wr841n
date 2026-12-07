@@ -50,6 +50,21 @@ tr.new td:first-child{box-shadow:inset 3px 0 0 var(--accent)}
 .unknown{color:var(--muted);font-style:italic;font-weight:400}
 .empty{padding:24px;text-align:center;color:var(--text2)}
 .show-sm{display:none}
+.pres{margin-top:20px}
+.pres-head{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;margin-bottom:10px}
+.pres-head h2{font-size:16px;font-weight:600;margin:0}
+.pres .wrap{padding:10px 12px 12px;overflow:visible}
+.prow{display:grid;grid-template-columns:170px 1fr;gap:10px;align-items:center;min-height:26px}
+.prow .pn{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px}
+.track{position:relative;height:24px}
+.track .gl{position:absolute;top:0;bottom:0;width:1px;background:var(--grid)}
+.seg-bar{position:absolute;top:0;height:24px;min-width:6px;padding:7px 0;background:var(--good);background-clip:content-box;border-radius:4px;cursor:default;outline-offset:1px}
+.seg-bar:hover,.seg-bar:focus-visible{filter:brightness(1.15)}
+.axis{position:relative;height:18px;margin-left:180px;color:var(--muted);font-size:11px}
+.axis span{position:absolute;transform:translateX(-50%);white-space:nowrap}
+.tip{position:fixed;z-index:5;pointer-events:none;background:var(--surface);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:6px 9px;font-size:12px;box-shadow:0 2px 8px rgba(0,0,0,.15)}
+.tip b{display:block;font-size:13px}
+@media (max-width:640px){.prow{grid-template-columns:1fr;gap:0;margin-bottom:6px}.axis{margin-left:0}}
 @media (max-width:640px){.tiles{gap:8px}.tile{padding:10px}.tile .value{font-size:19px}.hide-sm{display:none}.show-sm{display:block}.show-sm+br{display:none}th .show-sm{display:inline}}
 </style>
 </head>
@@ -85,6 +100,18 @@ tr.new td:first-child{box-shadow:inset 3px 0 0 var(--accent)}
   <tbody></tbody>
 </table>
 </div>
+<section class="pres" aria-labelledby="presTitle">
+  <div class="pres-head">
+    <h2 id="presTitle">When devices were online</h2>
+    <div class="seg" id="presRange" role="group" aria-label="Period">
+      <button type="button" data-h="24" aria-pressed="true">24 h</button>
+      <button type="button" data-h="168" aria-pressed="false">7 days</button>
+    </div>
+    <span class="hint" id="presNote"></span>
+  </div>
+  <div class="wrap"><div id="presRows"></div><div class="axis" id="presAxis" aria-hidden="true"></div></div>
+</section>
+<div class="tip" id="tip" hidden></div>
 </main>
 
 <script>
@@ -93,9 +120,9 @@ const $ = id => document.getElementById(id);
 const ANON = "00000000000000000000000000000000";
 let devs = [], filter = "all", sortKey = "ip", sortDir = 1, now = 0;
 
-async function rpc(method) {
+async function rpc(method, args) {
   const r = await fetch("/ubus", {method: "POST", headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({jsonrpc: "2.0", id: 1, method: "call", params: [ANON, "lanwatch", method, {}]})});
+    body: JSON.stringify({jsonrpc: "2.0", id: 1, method: "call", params: [ANON, "lanwatch", method, args || {}]})});
   const j = await r.json();
   if (j.error) throw new Error(j.error.message || "RPC error");
   if (j.result[0] !== 0) throw new Error("ubus status " + j.result[0]);
@@ -188,11 +215,93 @@ async function load() {
     const swept = st.last_sweep ? `last sweep ${ago(st.last_sweep)}` : "first sweep in progress";
     s.textContent = `Watching ${st.interface}${st.address ? " (" + st.address + ")" : ""} · ${swept} · every ${Math.round(st.sweep_interval / 60)} min`;
     render();
+    loadPresence();
   } catch (e) {
     $("status").textContent = "Cannot load the device list: " + e.message;
   }
 }
 
+
+/* ---- presence timeline: one row per device, its online periods as bars ---- */
+let pres = null, presHours = 24;
+const hm = t => new Date(t * 1000).toLocaleTimeString(undefined, {hour: "2-digit", minute: "2-digit"});
+const dayHm = t => new Date(t * 1000).toLocaleString(undefined, {weekday: "short", hour: "2-digit", minute: "2-digit"});
+function dur(s) {
+  s = Math.max(60, s);
+  const h = Math.floor(s / 3600), m = Math.round(s % 3600 / 60);
+  return h ? (m ? `${h} h ${m} min` : `${h} h`) : `${m} min`;
+}
+function showTip(e, el) {
+  const t = $("tip"); t.textContent = "";
+  text(t, el.dataset.dur).style.fontWeight = 600; t.firstChild.style.display = "block";
+  text(t, el.dataset.when);
+  text(t, el.dataset.name, "sub2").style.display = "block";
+  t.hidden = false;
+  const r = el.getBoundingClientRect(), x = e && e.clientX != null ? e.clientX : r.left + r.width / 2;
+  t.style.left = Math.min(innerWidth - t.offsetWidth - 8, Math.max(8, x - t.offsetWidth / 2)) + "px";
+  t.style.top = (r.top - t.offsetHeight - 6 < 8 ? r.bottom + 6 : r.top - t.offsetHeight - 6) + "px";
+}
+function renderPresence() {
+  const rows = $("presRows"), axis = $("presAxis"), note = $("presNote");
+  rows.textContent = ""; axis.textContent = "";
+  if (!pres) return;
+  const end = pres.now, start = end - presHours * 3600, span = end - start;
+  const pct = t => (Math.min(end, Math.max(start, t)) - start) / span * 100;
+  const byMac = new Map(devs.map(d => [d.mac, d]));
+  const list = Object.entries(pres.devices || {}).map(([mac, sp]) => ({mac, sp, d: byMac.get(mac) || {mac}}))
+    .filter(x => x.sp.some(([a, b]) => b >= start))
+    .sort((x, y) => (y.d.online ? 1 : 0) - (x.d.online ? 1 : 0) || (x.d.name || x.d.vendor || "~").localeCompare(y.d.name || y.d.vendor || "~"));
+  note.textContent = (pres.truncated ? "Some devices are left out (too much to show at once). " : "") +
+    `About 5-minute steps: a device counts as away after ${Math.round(pres.gap / 60)} min unseen.`;
+  if (!list.length) { const p = document.createElement("p"); p.className = "empty"; p.textContent = "No periods recorded yet: they build up while lanwatch runs."; rows.appendChild(p); return; }
+  // grid lines + axis labels: every 3 h (24 h view) or at midnight (7 days)
+  const ticks = [], step = presHours <= 24 ? 3 * 3600 : 86400, d0 = new Date(start * 1000);
+  if (presHours <= 24) { d0.setMinutes(0, 0, 0); d0.setHours(Math.ceil(d0.getHours() / 3) * 3); }
+  else { d0.setHours(24, 0, 0, 0); }
+  for (let t = d0.getTime() / 1000; t < end; t += step) ticks.push(t);
+  for (const t of ticks) {
+    const l = document.createElement("span"); l.style.left = pct(t) + "%";
+    l.textContent = presHours <= 24 ? hm(t) : new Date(t * 1000).toLocaleDateString(undefined, {weekday: "short", day: "numeric"});
+    if (pct(t) > 3 && pct(t) < 97) axis.appendChild(l);
+  }
+  for (const {mac, sp, d} of list) {
+    const row = document.createElement("div"); row.className = "prow";
+    const name = d.name || d.vendor || mac;
+    const pn = document.createElement("div"); pn.className = "pn"; pn.title = `${name} · ${d.ip || "no IP"} · ${mac}`;
+    const dot = text(pn, "", "dot"); dot.style.background = d.online ? "var(--good)" : "var(--offline)";
+    text(pn, name);
+    const tr = document.createElement("div"); tr.className = "track";
+    for (const t of ticks) { const g = document.createElement("div"); g.className = "gl"; g.style.left = pct(t) + "%"; tr.appendChild(g); }
+    sp.forEach(([a, b], i) => {
+      const live = i === sp.length - 1 && end - b <= pres.gap;   // still online: runs to now
+      if (live) b = end;
+      if (b < start) return;
+      const s = document.createElement("div"); s.className = "seg-bar"; s.tabIndex = 0;
+      s.style.left = pct(a) + "%"; s.style.width = Math.max(0, pct(b) - pct(a)) + "%";
+      s.dataset.name = name;
+      s.dataset.dur = (live ? "Online for " : "Online ") + dur(b - a);
+      s.dataset.when = (presHours <= 24 ? hm(a) : dayHm(a)) + " – " + (live ? "now" : presHours <= 24 ? hm(b) : dayHm(b));
+      s.setAttribute("aria-label", `${name}: ${s.dataset.dur}, ${s.dataset.when}`);
+      s.addEventListener("pointermove", e => showTip(e, s));
+      s.addEventListener("pointerleave", () => { $("tip").hidden = true; });
+      s.addEventListener("focus", () => showTip(null, s));
+      s.addEventListener("blur", () => { $("tip").hidden = true; });
+      tr.appendChild(s);
+    });
+    row.append(pn, tr); rows.appendChild(row);
+  }
+}
+async function loadPresence() {
+  try { pres = await rpc("presence", {since: Math.floor(Date.now() / 1000) - presHours * 3600}); }
+  catch (e) { pres = null; $("presNote").textContent = "Presence isn't available: " + e.message; }
+  renderPresence();
+}
+for (const b of $("presRange").children)
+  b.addEventListener("click", () => {
+    presHours = +b.dataset.h;
+    for (const x of $("presRange").children) x.setAttribute("aria-pressed", x === b);
+    loadPresence();
+  });
 for (const b of $("filters").children)
   b.addEventListener("click", () => {
     filter = b.dataset.f;

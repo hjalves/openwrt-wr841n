@@ -1,9 +1,13 @@
 {
 	"unauthenticated": {
-		"description": "Anonymous read access to the list of devices on the LAN",
+		"description": "Anonymous read access to the list of devices on the LAN and when they were online",
 		"read": {
 			"ubus": {
-				"lanwatch": [ "devices", "status" ]
+				"lanwatch": [
+					"devices",
+					"status",
+					"presence"
+				]
 			}
 		}
 	}

@@ -119,6 +119,79 @@ static uint32_t now_s(void)
 	return (uint32_t)time(NULL);
 }
 
+/* ---- presence: when each device was online ----
+ * A device's current period is open from its first sighting after a gap; when it is next
+ * seen after a gap longer than the "online" window (two sweeps plus a minute), the period
+ * [start, last_seen] is closed into a ring shared by all devices, oldest overwritten first.
+ * RAM only; with -P the ring and the open periods are written to a file (in /tmp) when
+ * lanwatch stops and read back at start. */
+#define SPAN_MAX       2048
+#define PRES_MAGIC     0x4c575052u /* "LWPR" */
+#define PRES_VERSION   1u
+#define MIN_VALID_TIME 1577836800u /* 2020: before that the clock isn't set */
+
+struct span { uint8_t mac[6], pad[2]; uint32_t start, end; };
+static struct span spans[SPAN_MAX];   /* closed periods, a ring */
+static unsigned nspans, span_head;    /* span_head: the next slot to write */
+static struct span opens[MAX_DEV];    /* the current period per device (end unused) */
+static unsigned nopen;
+static const char *cfg_presence;
+
+static struct span *open_find(const uint8_t *mac)
+{
+	unsigned i;
+
+	for (i = 0; i < nopen; i++)
+		if (!memcmp(opens[i].mac, mac, 6))
+			return &opens[i];
+	return NULL;
+}
+
+static void span_close(const uint8_t *mac, uint32_t start, uint32_t end)
+{
+	struct span *s = &spans[span_head];
+
+	memcpy(s->mac, mac, 6);
+	s->pad[0] = s->pad[1] = 0;
+	s->start = start;
+	s->end = end;
+	span_head = (span_head + 1) % SPAN_MAX;
+	if (nspans < SPAN_MAX)
+		nspans++;
+}
+
+/* The device is being forgotten: drop its open period (its closed ones age out) */
+static void presence_forget(const uint8_t *mac)
+{
+	struct span *o = open_find(mac);
+
+	if (o)
+		*o = opens[--nopen];
+}
+
+/* d is seen now; call before d->last_seen is updated */
+static void presence_seen(const uint8_t *mac, uint32_t last_seen, uint32_t now)
+{
+	struct span *o = open_find(mac);
+
+	if (now < MIN_VALID_TIME)
+		return;
+	if (!o) {
+		if (nopen == MAX_DEV)
+			return;
+		o = &opens[nopen++];
+		memcpy(o->mac, mac, 6);
+		o->start = now;
+		return;
+	}
+	/* last_seen > now: the clock went back (e.g. at boot, before NTP); leave it */
+	if (last_seen <= now && now - last_seen > cfg_sweep * 2 + 60) {
+		if (last_seen >= o->start && last_seen >= MIN_VALID_TIME)
+			span_close(mac, o->start, last_seen);
+		o->start = now;
+	}
+}
+
 /* ------------------------------------------------------------------ */
 /* Text helpers                                                       */
 /* ------------------------------------------------------------------ */
@@ -282,6 +355,7 @@ static struct dev *dev_alloc(void)
 			if (!(devs[i].via & V_SELF) && (oldest == MAX_DEV || devs[i].last_seen < devs[oldest].last_seen))
 				oldest = i;
 		d = &devs[oldest];
+		presence_forget(d->mac);
 	}
 	memset(d, 0, sizeof(*d));
 	return d;
@@ -302,6 +376,8 @@ static struct dev *dev_seen(const uint8_t *mac, uint8_t via)
 		       mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 		unsaved_new++;
 	}
+	if (!(d->via & V_SELF))
+		presence_seen(d->mac, d->last_seen, now);
 	d->last_seen = now;
 	d->via |= via;
 	dirty = true;
@@ -434,6 +510,51 @@ static void state_load(void)
 	}
 	fclose(f);
 	last_save = now_s();
+}
+
+static void presence_save(void)
+{
+	char tmp[PATH_MAX];
+	uint32_t hdr[4] = { PRES_MAGIC, PRES_VERSION, nspans, nopen };
+	unsigned first = (span_head + SPAN_MAX - nspans) % SPAN_MAX, n1 = nspans;
+	bool ok;
+	FILE *f;
+
+	if (!cfg_presence || snprintf(tmp, sizeof(tmp), "%s.tmp", cfg_presence) >= (int)sizeof(tmp) ||
+	    !(f = fopen(tmp, "wb")))
+		return;
+	if (first + n1 > SPAN_MAX)   /* the ring wraps: oldest part first */
+		n1 = SPAN_MAX - first;
+	ok = fwrite(hdr, sizeof(hdr), 1, f) == 1 &&
+	     fwrite(&spans[first], sizeof(spans[0]), n1, f) == n1 &&
+	     fwrite(spans, sizeof(spans[0]), nspans - n1, f) == nspans - n1 &&
+	     fwrite(opens, sizeof(opens[0]), nopen, f) == nopen;
+	if (fclose(f) != 0 || !ok || rename(tmp, cfg_presence) != 0)
+		unlink(tmp);
+}
+
+static void presence_load(void)
+{
+	uint32_t hdr[4];
+	unsigned i;
+	FILE *f;
+
+	if (!cfg_presence || !(f = fopen(cfg_presence, "rb")))
+		return;
+	if (fread(hdr, sizeof(hdr), 1, f) == 1 && hdr[0] == PRES_MAGIC && hdr[1] == PRES_VERSION &&
+	    hdr[2] <= SPAN_MAX && hdr[3] <= MAX_DEV) {
+		nspans = (unsigned)fread(spans, sizeof(spans[0]), hdr[2], f);
+		span_head = nspans % SPAN_MAX;
+		if (nspans == hdr[2]) {
+			struct span o;
+
+			for (i = 0; i < hdr[3] && fread(&o, sizeof(o), 1, f) == 1; i++)
+				if (dev_find(o.mac) && !open_find(o.mac) && nopen < MAX_DEV)   /* only devices still known */
+					opens[nopen++] = o;
+		}
+		syslog(LOG_INFO, "loaded %u presence periods and %u open ones from %s", nspans, nopen, cfg_presence);
+	}
+	fclose(f);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1757,6 +1878,7 @@ static void expire_devices(uint32_t now)
 			syslog(LOG_INFO, "forgetting %02x:%02x:%02x:%02x:%02x:%02x (%s), not seen for %u days",
 			       d->mac[0], d->mac[1], d->mac[2], d->mac[3], d->mac[4], d->mac[5],
 			       d->name[0] ? d->name : "no name", (now - d->last_seen) / 86400);
+			presence_forget(d->mac);
 			devs[i] = devs[--ndev];   /* order doesn't matter: the page sorts */
 			n++;
 			continue;
@@ -1913,9 +2035,90 @@ static int m_status(struct ubus_context *ctx, struct ubus_object *obj,
 	return ubus_send_reply(ctx, req, b.head);
 }
 
+/* presence {since?, mac?}: periods per device, [start, end] pairs, oldest first. The last pair
+ * of a device is its current period (end = last seen; it is online if that is within "gap").
+ * Replies stop at about 36 KB ("truncated"), for the 2015 uhttpd. */
+enum { P_SINCE, P_MAC, __P_MAX };
+static const struct blobmsg_policy presence_policy[__P_MAX] = {
+	[P_SINCE] = { .name = "since", .type = BLOBMSG_TYPE_INT32 },
+	[P_MAC] = { .name = "mac", .type = BLOBMSG_TYPE_STRING },
+};
+
+static bool parse_mac(const char *s, uint8_t mac[6])
+{
+	unsigned v[6], i;
+	char end;
+
+	if (sscanf(s, "%2x:%2x:%2x:%2x:%2x:%2x%c", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &end) != 6)
+		return false;
+	for (i = 0; i < 6; i++)
+		mac[i] = (uint8_t)v[i];
+	return true;
+}
+
+static int m_presence(struct ubus_context *ctx, struct ubus_object *obj,
+                      struct ubus_request_data *req, const char *method, struct blob_attr *msg)
+{
+	struct blob_attr *tb[__P_MAX];
+	uint32_t now = now_s(), since = now - 86400;
+	uint8_t want[6];
+	bool one = false, truncated = false;
+	unsigned i, k;
+	void *tbl;
+
+	(void)obj; (void)method;
+	blobmsg_parse(presence_policy, __P_MAX, tb, blob_data(msg), blob_len(msg));
+	if (tb[P_SINCE])
+		since = blobmsg_get_u32(tb[P_SINCE]);
+	if (tb[P_MAC]) {
+		if (!parse_mac(blobmsg_get_string(tb[P_MAC]), want))
+			return UBUS_STATUS_INVALID_ARGUMENT;
+		one = true;
+	}
+	blob_buf_init(&b, 0);
+	blobmsg_add_u32(&b, "now", now);
+	blobmsg_add_u32(&b, "since", since);
+	blobmsg_add_u32(&b, "gap", cfg_sweep * 2 + 60);
+	tbl = blobmsg_open_table(&b, "devices");
+	for (i = 0; i < nopen && !truncated; i++) {
+		const struct span *o = &opens[i];
+		const struct dev *d = dev_find(o->mac);
+		char mac[18];
+		void *arr, *pr;
+
+		if (!d || (one && memcmp(o->mac, want, 6)) || d->last_seen < since)
+			continue;
+		snprintf(mac, sizeof(mac), "%02x:%02x:%02x:%02x:%02x:%02x",
+		         o->mac[0], o->mac[1], o->mac[2], o->mac[3], o->mac[4], o->mac[5]);
+		arr = blobmsg_open_array(&b, mac);
+		for (k = 0; k < nspans; k++) {
+			const struct span *s = &spans[(span_head + SPAN_MAX - nspans + k) % SPAN_MAX];
+
+			if (s->end < since || memcmp(s->mac, o->mac, 6))
+				continue;
+			pr = blobmsg_open_array(&b, NULL);
+			blobmsg_add_u32(&b, NULL, s->start);
+			blobmsg_add_u32(&b, NULL, s->end);
+			blobmsg_close_array(&b, pr);
+		}
+		pr = blobmsg_open_array(&b, NULL);
+		blobmsg_add_u32(&b, NULL, o->start);
+		blobmsg_add_u32(&b, NULL, d->last_seen);
+		blobmsg_close_array(&b, pr);
+		blobmsg_close_array(&b, arr);
+		if (blob_len(b.head) > 36000)
+			truncated = true;
+	}
+	blobmsg_close_table(&b, tbl);
+	if (truncated)
+		blobmsg_add_u8(&b, "truncated", true);
+	return ubus_send_reply(ctx, req, b.head);
+}
+
 static const struct ubus_method methods[] = {
 	UBUS_METHOD_NOARG("devices", m_devices),
 	UBUS_METHOD_NOARG("status", m_status),
+	UBUS_METHOD("presence", m_presence, presence_policy),
 };
 static struct ubus_object_type obj_type = UBUS_OBJECT_TYPE("lanwatch", methods);
 static struct ubus_object ubus_obj = {
@@ -1942,6 +2145,7 @@ static void usage(const char *prog)
 		"  -i device    LAN bridge to watch (default br-lan)\n"
 		"  -w device    Wi-Fi interface for signal of our own clients (default wlan0, '' = none)\n"
 		"  -f file      keep the device list in file (written on new devices, daily, on stop)\n"
+		"  -P file      keep presence periods in file across restarts (written on stop; use /tmp)\n"
 		"  -o file      vendor table (default /usr/share/lanwatch/oui.bin)\n"
 		"  -t seconds   ARP sweep interval (default 300, minimum 60)\n"
 		"  -x days      forget devices not seen for this long (default 30, 0 = never)\n"
@@ -1959,11 +2163,12 @@ int main(int argc, char **argv)
 	int opt;
 	struct sockaddr_in any;
 
-	while ((opt = getopt(argc, argv, "i:w:f:o:t:s:H:U:E:x:y:h")) != -1) {
+	while ((opt = getopt(argc, argv, "i:w:f:o:t:s:H:U:E:x:y:P:h")) != -1) {
 		switch (opt) {
 		case 'i': cfg_if = optarg; break;
 		case 'w': cfg_wifi = optarg; break;
 		case 'f': cfg_state = *optarg ? optarg : NULL; break;
+		case 'P': cfg_presence = *optarg ? optarg : NULL; break;
 		case 'o': cfg_oui = optarg; break;
 		case 't':
 			cfg_sweep = (unsigned)strtoul(optarg, NULL, 10);
@@ -2014,6 +2219,7 @@ int main(int argc, char **argv)
 	}
 	oui_load();
 	state_load();
+	presence_load();
 
 	udpfd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
 	memset(&any, 0, sizeof(any));
@@ -2051,6 +2257,7 @@ int main(int argc, char **argv)
 
 	if (cfg_state && (dirty || unsaved_new))
 		state_save();
+	presence_save();
 	if (ubus_ever_connected)
 		ubus_shutdown(&conn.ctx);
 	uloop_done();
