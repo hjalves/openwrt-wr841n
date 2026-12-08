@@ -72,6 +72,22 @@ tr.new td:first-child{box-shadow:inset 3px 0 0 var(--accent)}
 .sigsvg .band{fill:var(--accent);fill-opacity:.16}
 @media (prefers-color-scheme:dark){.sigsvg .band{fill-opacity:.3}}
 .sigl{border:0;background:none;padding:0;font:inherit;color:var(--accent);cursor:pointer;text-decoration:underline dotted;text-underline-offset:2px}
+.edit{border:0;background:none;color:var(--text2);font:inherit;font-size:13px;padding:2px 6px;margin-left:2px;border-radius:6px;cursor:pointer;vertical-align:1px}
+.edit:hover{background:var(--wash);color:var(--text)}
+dialog{border:1px solid var(--border);border-radius:14px;background:var(--surface);color:var(--text);padding:20px 22px;width:min(420px,92vw);font:14px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif}
+dialog::backdrop{background:rgba(0,0,0,.45)}
+dialog h2{font-size:17px;margin:0 0 2px}
+dialog label{display:block;font-weight:600;margin:14px 0 4px}
+dialog input{width:100%;font:inherit;font-size:16px;padding:7px 10px;border:1px solid var(--border);border-radius:8px;background:var(--page);color:var(--text)}
+dialog input:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+dialog .hint{margin:5px 0 0}
+.err{color:var(--critical);margin:10px 0 0}
+.btns{display:flex;flex-wrap:wrap;gap:8px;margin-top:18px}
+.btns button{font:inherit;padding:7px 14px;border-radius:8px;border:1px solid var(--border);background:var(--surface);color:var(--text);cursor:pointer}
+.btns button:hover{background:var(--wash)}
+.btns .primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.btns .primary:hover{background:var(--accent);filter:brightness(1.1)}
+.btns .right{margin-left:auto}
 @media (max-width:640px){.prow{grid-template-columns:1fr;gap:0;margin-bottom:6px}.axis{margin-left:0}}
 @media (max-width:640px){.tiles{gap:8px}.tile{padding:10px}.tile .value{font-size:19px}.hide-sm{display:none}.show-sm{display:block}.show-sm+br{display:none}th .show-sm{display:inline}}
 </style>
@@ -133,6 +149,26 @@ tr.new td:first-child{box-shadow:inset 3px 0 0 var(--accent)}
     <p class="hint" id="sigDesc" style="margin:6px 0 0"></p></div>
 </section>
 <div class="tip" id="tip" hidden></div>
+<dialog id="ren" aria-labelledby="renTitle">
+  <form id="renForm">
+    <h2 id="renTitle">Rename device</h2>
+    <div class="sub2" id="renWho"></div>
+    <label for="renName">Name</label>
+    <input id="renName" type="text" autocomplete="off" spellcheck="false" placeholder="Automatic">
+    <p class="hint" id="renSrc"></p>
+    <div id="renPwBox" hidden>
+      <label for="renPw">Router password</label>
+      <input id="renPw" type="password" autocomplete="current-password">
+      <p class="hint" id="renPwWhy">Renaming needs a login, once per browser tab.</p>
+    </div>
+    <p class="err" id="renErr" role="alert" hidden></p>
+    <div class="btns">
+      <button type="submit" class="primary" id="renSave">Save</button>
+      <button type="button" id="renReset">Reset to automatic</button>
+      <button type="button" id="renCancel" class="right">Cancel</button>
+    </div>
+  </form>
+</dialog>
 </main>
 
 <script>
@@ -203,6 +239,11 @@ function render() {
     td = cell(tr);
     if (d.name) text(td, d.name, "name"); else text(td, "Unknown", "name unknown");
     if (d.new) { const b = text(td, "New", "badge"); b.title = "First seen " + fullTime(d.first_seen); }
+    {
+      const eb = document.createElement("button"); eb.type = "button"; eb.className = "edit"; eb.textContent = "✎";
+      eb.title = "Rename"; eb.setAttribute("aria-label", "Rename " + (d.name || d.mac));
+      eb.addEventListener("click", () => openRename(d)); td.appendChild(eb);
+    }
     {  /* phones: the Status column is hidden, so show status here */
       const st = text(td, "", "sub2 show-sm"), dd = text(st, "", "dot");
       dd.style.background = d.online ? "var(--good)" : "var(--offline)";
@@ -212,7 +253,7 @@ function render() {
     if (d.info) text(td, d.info, "sub2 show-sm").title = "From " + d.info_source;  /* Details column is hidden on phones */
     const how = (d.seen_via || []).map(v => VIA[v] || v).join(", ");
     td.appendChild(document.createElement("br"));
-    text(td, (d.name_source ? `name via ${d.name_source} · ` : "") + `seen via ${how}`, "sub2");
+    text(td, (d.name_source == "custom" ? "custom name · " : d.name_source ? `name via ${d.name_source} · ` : "") + `seen via ${how}`, "sub2");
     td = cell(tr, "num");
     td.appendChild(document.createTextNode(d.ip || "–"));
     text(td, d.mac, "sub2 mono show-sm");  /* phones: MAC and vendor columns are hidden */
@@ -325,6 +366,62 @@ for (const b of $("presRange").children)
     for (const x of $("presRange").children) x.setAttribute("aria-pressed", x === b);
     loadPresence();
   });
+/* ---- renaming: needs a logged-in session (the same one as the admin page, per tab) ---- */
+let sid = sessionStorage.getItem("admin-sid") || "", renDev = null;
+async function ubus(session, obj, method, args) {
+  let r;
+  try {
+    r = await fetch("/ubus", {method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({jsonrpc: "2.0", id: 1, method: "call", params: [session, obj, method, args]})});
+  } catch (e) { throw new Error("Can't reach the device."); }
+  return r.json();
+}
+function renMsg(m) { const e = $("renErr"); e.textContent = m || ""; e.hidden = !m; }
+function renAskPw(why) {
+  $("renPwBox").hidden = false; $("renPw").value = "";
+  $("renPwWhy").textContent = why || "Renaming needs a login, once per browser tab.";
+  $("renPw").focus();
+}
+function openRename(d) {
+  renDev = d; renMsg("");
+  $("renWho").textContent = [d.ip, d.mac, d.vendor].filter(Boolean).join(" · ");
+  $("renName").value = d.name || "";
+  $("renSrc").textContent = d.name_source == "custom" ? "A custom name: no automatic name replaces it." :
+    d.name ? `Now the name the device gave via ${d.name_source}. A name saved here replaces it for good.` : "No name heard from the device yet.";
+  $("renReset").hidden = !d.name;
+  $("renPwBox").hidden = !!sid;
+  $("ren").showModal(); $("renName").focus(); $("renName").select();
+}
+async function doRename(name) {
+  renMsg("");
+  if (new TextEncoder().encode(name.trim()).length > 47) return renMsg("That name is too long (47 bytes at most).");
+  if (!sid) {
+    if ($("renPwBox").hidden) return renAskPw();
+    if (!$("renPw").value) return renMsg("Enter the router password."), $("renPw").focus();
+    const j = await ubus(ANON, "session", "login", {username: "root", password: $("renPw").value, timeout: 1800});
+    if (!(j.result && j.result[0] === 0)) return renMsg("Wrong password."), $("renPw").focus();
+    sid = j.result[1].ubus_rpc_session; sessionStorage.setItem("admin-sid", sid);
+  }
+  const j = await ubus(sid, "lanwatch", "rename", {mac: renDev.mac, name});
+  if (j.error) {   // -32002: the session expired (or was never valid)
+    sid = ""; sessionStorage.removeItem("admin-sid");
+    return renAskPw("Your login has expired. Enter the router password again.");
+  }
+  const code = j.result[0];
+  if (code === 2) return renMsg("That name has characters that aren't allowed.");
+  if (code === 5) return renMsg("This device is no longer in the list.");
+  if (code !== 0) return renMsg("The device refused it (ubus status " + code + ").");
+  $("ren").close();
+  load();
+}
+async function renBusy(btn, fn) {
+  const all = $("renForm").querySelectorAll("button"); all.forEach(b => b.disabled = true);
+  try { await fn(); } catch (e) { renMsg(e.message); } finally { all.forEach(b => b.disabled = false); }
+}
+$("renForm").addEventListener("submit", e => { e.preventDefault(); renBusy($("renSave"), () => doRename($("renName").value)); });
+$("renReset").addEventListener("click", () => renBusy($("renReset"), () => doRename("")));
+$("renCancel").addEventListener("click", () => $("ren").close());
+
 /* ---- Wi-Fi signal: one device at a time, average line with a lowest–highest band ---- */
 let sigSum = null, sigPts = null, sigMac = "", sigHours = 24, sigIdx = -1, sigGeo = null;
 const SVGNS = "http://www.w3.org/2000/svg";

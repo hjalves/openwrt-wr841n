@@ -65,10 +65,10 @@ static const char *const via_names[] = { "arp", "dhcp", "mdns", "ssdp", "netbios
 /* Name sources, in increasing priority. */
 /* Values are stored in the state file, so new sources are appended; their
  * ranking is in name_prio[] / info_prio[]. */
-enum { N_NONE, N_MDNS_ID, N_NBNS, N_MDNS_REV, N_MDNS, N_CAST, N_DHCP, N_SELF, N_UPNP, N_HUAWEI };
-static const char *const name_src_names[] = { "", "mdns-id", "netbios", "mdns-reverse", "mdns", "cast", "dhcp", "self", "upnp", "huawei-dhcp" };
-/* Ranks: self > DHCP seen here > the Huawei's DHCP leases > Cast > UPnP > mDNS > ... */
-static const uint8_t name_prio[] = { 0, 1, 2, 3, 4, 6, 8, 9, 5, 7 };
+enum { N_NONE, N_MDNS_ID, N_NBNS, N_MDNS_REV, N_MDNS, N_CAST, N_DHCP, N_SELF, N_UPNP, N_HUAWEI, N_USER };
+static const char *const name_src_names[] = { "", "mdns-id", "netbios", "mdns-reverse", "mdns", "cast", "dhcp", "self", "upnp", "huawei-dhcp", "custom" };
+/* Ranks: custom (set with "rename") > self > DHCP seen here > the Huawei's DHCP leases > Cast > UPnP > mDNS > ... */
+static const uint8_t name_prio[] = { 0, 1, 2, 3, 4, 6, 8, 9, 5, 7, 10 };
 
 /* Info sources, in increasing priority. */
 enum { I_NONE, I_GATEWAY, I_DHCP, I_SSDP, I_MODEL, I_SELF, I_UPNP };
@@ -1998,7 +1998,8 @@ static void expire_devices(uint32_t now)
 		unsigned days = (d->mac[0] & 2) ? cfg_expire_private : cfg_expire;
 
 		/* last_seen > now: the clock is behind (e.g. just after boot, before NTP) */
-		if (!(d->via & V_SELF) && days && d->last_seen <= now && now - d->last_seen > days * 86400u) {
+		if (!(d->via & V_SELF) && d->name_src != N_USER &&   /* named by hand: kept */
+		    days && d->last_seen <= now && now - d->last_seen > days * 86400u) {
 			syslog(LOG_INFO, "forgetting %02x:%02x:%02x:%02x:%02x:%02x (%s), not seen for %u days",
 			       d->mac[0], d->mac[1], d->mac[2], d->mac[3], d->mac[4], d->mac[5],
 			       d->name[0] ? d->name : "no name", (now - d->last_seen) / 86400);
@@ -2380,11 +2381,105 @@ static int m_signal(struct ubus_context *ctx, struct ubus_object *obj,
 	return ubus_send_reply(ctx, req, b.head);
 }
 
+/* rename {mac, name?}: a custom name, which no other source replaces; without a name (or an
+ * empty one) the name is reset: cleared and asked for again, so the next source heard wins.
+ * Saved at once. Not in the anonymous ACL: only logged-in sessions can call it. */
+enum { R_MAC, R_NAME, __R_MAX };
+static const struct blobmsg_policy rename_policy[__R_MAX] = {
+	[R_MAC] = { .name = "mac", .type = BLOBMSG_TYPE_STRING },
+	[R_NAME] = { .name = "name", .type = BLOBMSG_TYPE_STRING },
+};
+
+/* Valid UTF-8 without control characters */
+static bool text_ok(const char *s)
+{
+	const uint8_t *p = (const uint8_t *)s;
+
+	while (*p) {
+		unsigned n = 0, i;
+		uint32_t c;
+
+		if (*p < 0x20 || *p == 0x7f)
+			return false;
+		if (*p < 0x80) {
+			p++;
+			continue;
+		}
+		if ((*p & 0xe0) == 0xc0) { n = 1; c = *p & 0x1f; }
+		else if ((*p & 0xf0) == 0xe0) { n = 2; c = *p & 0x0f; }
+		else if ((*p & 0xf8) == 0xf0) { n = 3; c = *p & 0x07; }
+		else
+			return false;
+		for (i = 1; i <= n; i++) {
+			if ((p[i] & 0xc0) != 0x80)
+				return false;
+			c = c << 6 | (p[i] & 0x3f);
+		}
+		if (c < (n == 1 ? 0x80u : n == 2 ? 0x800u : 0x10000u) || c > 0x10ffff || (c >= 0xd800 && c < 0xe000) ||
+		    (c >= 0x80 && c < 0xa0))
+			return false;
+		p += n + 1;
+	}
+	return true;
+}
+
+static int m_rename(struct ubus_context *ctx, struct ubus_object *obj,
+                    struct ubus_request_data *req, const char *method, struct blob_attr *msg)
+{
+	struct blob_attr *tb[__R_MAX];
+	char name[NAME_LEN], mac[18];
+	const char *in;
+	uint8_t want[6];
+	struct dev *d;
+	size_t l;
+
+	(void)obj; (void)method;
+	blobmsg_parse(rename_policy, __R_MAX, tb, blob_data(msg), blob_len(msg));
+	if (!tb[R_MAC] || !parse_mac(blobmsg_get_string(tb[R_MAC]), want))
+		return UBUS_STATUS_INVALID_ARGUMENT;
+	if (!(d = dev_find(want)))
+		return UBUS_STATUS_NOT_FOUND;
+	in = tb[R_NAME] ? blobmsg_get_string(tb[R_NAME]) : "";
+	while (*in == ' ')
+		in++;
+	l = strlen(in);
+	while (l && in[l - 1] == ' ')
+		l--;
+	if (l >= sizeof(name))
+		return UBUS_STATUS_INVALID_ARGUMENT;
+	memcpy(name, in, l);
+	name[l] = '\0';
+	if (!text_ok(name))
+		return UBUS_STATUS_INVALID_ARGUMENT;
+	snprintf(mac, sizeof(mac), "%02x:%02x:%02x:%02x:%02x:%02x", want[0], want[1], want[2], want[3], want[4], want[5]);
+	if (l) {
+		snprintf(d->name, sizeof(d->name), "%s", name);
+		d->name_src = N_USER;
+		syslog(LOG_INFO, "%s renamed to \"%s\"", mac, d->name);
+	} else {
+		d->name[0] = '\0';
+		d->name_src = N_NONE;
+		d->name_tried = 0;
+		if (d->ip)
+			send_name_queries(d);
+		syslog(LOG_INFO, "%s: name reset", mac);
+	}
+	dirty = true;
+	if (cfg_state)
+		state_save();
+	blob_buf_init(&b, 0);
+	blobmsg_add_string(&b, "mac", mac);
+	blobmsg_add_string(&b, "name", d->name);
+	blobmsg_add_string(&b, "name_source", name_src_names[d->name_src]);
+	return ubus_send_reply(ctx, req, b.head);
+}
+
 static const struct ubus_method methods[] = {
 	UBUS_METHOD_NOARG("devices", m_devices),
 	UBUS_METHOD_NOARG("status", m_status),
 	UBUS_METHOD("presence", m_presence, presence_policy),
 	UBUS_METHOD("signal", m_signal, signal_policy),
+	UBUS_METHOD("rename", m_rename, rename_policy),
 };
 static struct ubus_object_type obj_type = UBUS_OBJECT_TYPE("lanwatch", methods);
 static struct ubus_object ubus_obj = {

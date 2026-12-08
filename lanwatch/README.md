@@ -4,10 +4,10 @@ A small "Fing"-like service for the OpenWrt access point. It lists every device 
 
 | | |
 |---|---|
-| Daemon | `lanwatch`, 44 KiB stripped (45,220 bytes; the Huawei lease reader added about 6.6 KB, presence about 1.8 KB, the Wi-Fi signal history about 6.7 KB) |
+| Daemon | `lanwatch`, 44 KiB stripped (45,284 bytes; the Huawei lease reader added about 6.6 KB, presence about 1.8 KB, the Wi-Fi signal history about 6.7 KB, custom names 64 bytes of file size) |
 | Links to | only libraries already on the router: `libubus`, `libubox`, `libiwinfo`, `libgcc_s`, uClibc |
 | Vendor table | `/usr/share/lanwatch/oui.bin`, 29 KB |
-| Page | `/www/devices.html`, about 29 KB, with the presence timeline and the Wi-Fi signal chart |
+| Page | `/www/devices.html`, about 35 KB, with the presence timeline, the Wi-Fi signal chart and the rename editor |
 | Flash used | about 28 KiB in total on install |
 | RAM | about 840 KiB RSS, mostly shared libraries. The device table itself is at most 35 KB (256 × 140 bytes); presence takes 36 KB more (2,048 periods and 256 open ones, 16 bytes each), the Wi-Fi signal history up to 129 KB (8,192 buckets of 16 bytes and 32 open ones), touched only as it fills: 880 KiB RSS at the start |
 | Installed | 2026-11-15, enabled at boot (`/etc/init.d/lanwatch`) |
@@ -55,7 +55,7 @@ The socket asks the kernel for **all-multicast** reception (`PACKET_MR_ALLMULTI`
 
 **Placeholder DHCP hostnames are ignored:** `localhost`, `localhost.localdomain`, `(none)`, `none`, `unknown` and `null` are treated as if no hostname was sent. Samsung's Tizen TVs, for example, send `localhost`, which used to outrank the TV's real UPnP name (`[TV] Samsung`); once the TV got a static address it stopped asking for DHCP, so the placeholder could never be replaced. Placeholders already in the saved device list are dropped when it's loaded (since 2026-12-01).
 
-A name is replaced only by a source of the same or higher rank, so a device renamed through its usual source (for example its next DHCP request) shows the new name, but a name from a source that has gone silent stays until a source of the same rank or better says otherwise.
+A name is replaced only by a source of the same or higher rank, so a device renamed through its usual source (for example its next DHCP request) shows the new name, but a name from a source that has gone silent stays until a source of the same rank or better says otherwise. Such a stale name can be reset or replaced by hand (see Custom names below).
 
 **Details** come from: an mDNS model or Cast model, then the UPnP `modelName`, then the SSDP server header, then the DHCP vendor class, then "default gateway" for the router's default route.
 
@@ -109,6 +109,20 @@ When each device was online, for the timeline on the Devices page:
 
 The page draws one row per device with a bar per period, for 24 hours or 7 days; hovering or focusing a bar shows its length and times.
 
+## Custom names (since 2026-12-08)
+
+The ✎ button next to each name on the Devices page opens a small editor:
+- **Save** sets a **custom name**. It outranks every automatic source, so nothing replaces it; the device shows "custom name". Any text up to 47 bytes (UTF-8, so accents and emoji work), without control characters.
+- **Reset to automatic** (or saving an empty name) clears the name and lets the device be asked again: name queries go out at once if it has an IP, and the next name heard from any source wins, even a lower-ranked one. DHCP names come back when the device next asks for an address; the Huawei's names within the hour.
+- **Login:** renaming is the only change this page can make, so it asks for the router password the first time, then uses that session for the rest of the browser tab (the same session key as the admin page, so a tab already logged into the admin page doesn't ask). The anonymous ACL doesn't include `rename`; a logged-in root session can call it through the admin page's ACL.
+- **Storage:** custom names are kept in the device list (`devices.dat`), which is saved at once after every change. A device with a custom name is never forgotten by `expire_days`.
+- **Limit:** the name belongs to the MAC address, so a phone that picks a new private address shows up as a new, unnamed device.
+
+```sh
+ubus call lanwatch rename '{"mac":"aa:bb:cc:dd:ee:ff","name":"Living-room TV"}'
+ubus call lanwatch rename '{"mac":"aa:bb:cc:dd:ee:ff"}'     # reset to automatic
+```
+
 ## Wi-Fi signal (since 2026-12-08)
 
 The signal of this access point's own Wi-Fi clients over time, to find weak spots and devices that struggle:
@@ -127,12 +141,13 @@ The page shows one device at a time, picked from a list; it starts on the weakes
 | `status` | interface, address, device / online / new counts, sweep interval and count, last sweep, frames seen, signal buckets, state file and last save |
 | `presence` | when each device was online (see Presence above); arguments `since` (Unix time) and `mac`, both optional |
 | `signal` | Wi-Fi signal history (see Wi-Fi signal above); arguments `mac`, `since` and `step`, all optional |
+| `rename` | sets (`name`) or resets (no or empty `name`) a device's name (see Custom names above); argument `mac`; logged-in sessions only. Returns `mac`, `name`, `name_source` |
 
 Each device in `devices` has:
 - **Always:** `mac`, `private_mac`, `first_seen`, `last_seen`, `online`, `new`, `seen_via`.
-- **When known:** `ip`, `name` and `name_source`, `vendor`, `info` and `info_source`, `wifi_signal`.
+- **When known:** `ip`, `name` and `name_source` (`custom` for a name set by hand), `vendor`, `info` and `info_source`, `wifi_signal`.
 
-An rpcd ACL allows **anonymous** read of these four methods, like the traffic data, so anyone on the LAN can see the list (which any LAN scanner app could find anyway). Nothing can be changed through it.
+An rpcd ACL allows **anonymous** read of the four read methods, like the traffic data, so anyone on the LAN can see the list (which any LAN scanner app could find anyway). Nothing can be changed through it: `rename` needs a login.
 
 ```sh
 ubus call lanwatch devices
@@ -194,6 +209,7 @@ rm -r /usr/sbin/lanwatch /usr/share/lanwatch /etc/init.d/lanwatch /etc/config/la
 
 ## Verification performed (2026-11-15)
 
+- **Custom names (2026-12-08),** on the router, on a leftover unnamed test entry (`00:00:aa:bb:cc:dd`), left unnamed again afterwards: `"  Sala – câmara  "` saved trimmed, as `custom`, with `devices.dat` rewritten at once, and still there after a restart; refused with invalid argument: 48 bytes, a control character, a missing `mac`; an unknown MAC gives not found; the anonymous session gets "Access denied". In headless Chromium, desktop and a phone in dark mode: Save without a password asks for it, a wrong one says so, the right one saves and the row shows "custom name"; the next edit doesn't ask again; Reset brings back "Unknown"; a dead session asks for the password again. No script errors, no sideways scrolling.
 - **Wi-Fi signal (2026-12-08),** on the router: 5 clients got a bucket at the first reading; `step` 299 and a malformed `mac` are refused (invalid argument); a restart wrote the version 2 file (636 bytes) and loaded the buckets back; a version 1 file from the previous build loaded its presence periods. 880 KiB RSS. The anonymous call answers after an rpcd restart. The page, with a day and a week of synthetic readings put into the `signal` replies (everything else real), on desktop and a phone in dark mode: the device list, the line and band, a gap for the hours away, the hover and arrow-key tooltips, the 7-day view, and the device-list link selecting its device; no script errors and no sideways scrolling.
 - **Presence (2026-12-07):** built natively and run on the VM's LAN interface with a 60-second sweep (a 3-minute gap): a device that answered at 22:10:09, then not until 22:14:09, got the period 22:10:09–22:10:09 closed and a new one opened, which grew to 22:17:09. Stopping wrote the file and starting read it back; a malformed `mac` is refused (invalid argument). On the router: 860 KiB RSS, the anonymous call answers once rpcd has been restarted (a reload didn't apply the new ACL), and the page, with a day and a week of sample periods injected into the reply, drew 9 rows and 44 bars on desktop and on a phone in dark mode, with tooltips and no sideways scrolling.
 
