@@ -16,8 +16,7 @@ A single-page admin interface at **http://192.168.0.254/admin.html**, linked fro
 | Tab | |
 |---|---|
 | **Status** | Model, firmware, kernel, router time, uptime, load, memory, flash; LAN/WAN up or down, address, gateway, DNS; Wi-Fi state, channel, power, country, security; the Wi-Fi clients with signal, link rates and idle time, named from [lanwatch](../lanwatch/README.md). Refreshes every 5 s. |
-| **Wi-Fi** | On/off, network name, security (WPA2, WPA/WPA2, open), password, hidden, WDS (`wds`: lets another access point connect as a wireless bridge, in 4-address mode); channel, width, transmit power and country. The channel, power and country lists come from the radio itself (`iwinfo`); country names come from the browser. A scan of nearby networks, with a count per channel. |
-| **Network** | LAN address, netmask, gateway, DNS servers. Shows whether the DHCP server is on, and what the LAN is using right now (address, gateway, DNS, bridge ports, MAC). |
+| **Network** | Wi-Fi and LAN on one tab. **Wi-Fi:** on/off, network name, security (WPA2, WPA/WPA2, open), password, hidden, WDS (`wds`: lets another access point connect as a wireless bridge, in 4-address mode); channel, width, transmit power and country. The channel, power and country lists come from the radio itself (`iwinfo`); country names come from the browser. One Save covers both Wi-Fi cards. **LAN:** address, netmask, gateway, DNS servers, with its own Save. Shows whether the DHCP server is on (only if dnsmasq is installed; this firmware leaves it out), and what the LAN is using right now (address, gateway, DNS, bridge ports, MAC). Until 2026-12-08 Wi-Fi had its own tab, with a scan of nearby networks; the scan is gone, and old `#wifi` links open this tab. |
 | **System** | Hostname; time zone (the POSIX TZ string the router needs is worked out from it, not shown); root password; services (start, stop, restart, enable or disable at boot; a running service offers Restart and Stop, a stopped one Start, one procd doesn't manage all three); processes; the system log with a filter, shown scrolled to its newest lines; restart. |
 | | **Processes**, like LuCI's: PID, user, CPU, memory and full command line, sortable by CPU, memory or PID, with a filter and optional kernel threads. CPU comes from BusyBox `top -b -n 2 -d 1` (the second reading; a single one always shows 0%). Hang up, Terminate and Kill send SIGHUP, SIGTERM or SIGKILL through procd's `system signal`, after a confirmation that warns specially for `procd`, `ubusd`, `rpcd`, `netifd` and `uhttpd`. On a phone, Services and Processes show each row as a small block (name and state, then the buttons; for processes, PID, CPU and memory, then the command cut to two lines, which a tap opens in full). |
 | **Alerts** | Push notifications through [alertd](../alertd/README.md). **Status** (every 15 s): whether alertd runs, which sources it reads, sends ok and failed, the last send's result, the queue, and each rule's state with its detail and since when; a **Send test notification** button (`alertd test`). **Delivery:** server, title prefix and check interval; the topic is shown in full in a plain text field and edited in place (a new topic under 16 characters asks for confirmation, since anyone who knows it can read the alerts; an empty one is refused); the access token is shown only as its first 4 characters, and "Set"/"Change" opens an empty password field for a new one. **Rules:** each rule's switch and duration, the signal thresholds (dBm, dB) the weather thresholds in °C, km/h and mm/h, and the flash-space threshold in KB, and **Devices**: lanwatch's devices (watched ones first, with their online dot, IP and MAC) with "Online" and "Offline" checkboxes, saved as the `watch_online` and `watch_offline` lists, plus the extra wait before "offline", the weather ones converted to and from weatherd's 0.1-unit values (km/h is stored as 0.1 m/s and shown rounded to whole km/h). Saving goes through `admin-apply`, so procd restarts alertd, which resets its queue and rule states. |
@@ -71,7 +70,7 @@ The router's current `WET0WEST,M3.5.0/1,M10.5.0` (Lisbon) is reproduced exactly.
 - **What a session can do:** the ACL gives the logged-in root session every ubus object, every uci config and uploads. It's granted through the `'*'` read/write lists of the `root` login in `/etc/config/rpcd`. **Anonymous users get nothing new:** the anonymous ACLs of huawei-trafficd and lanwatch are unchanged.
 - **Plain HTTP, as with LuCI here:** the password and session ID cross the LAN unencrypted (uhttpd has no TLS module installed).
 - **Cross-site requests:** the session ID travels in the request body, not a cookie, so another website can't make requests in your name.
-- **Text from the network:** everything that comes from the router or other devices (SSIDs from a scan, device names, log lines) is inserted as text, never as HTML.
+- **Text from the network:** everything that comes from the router or other devices (device names, log lines) is inserted as text, never as HTML.
 - **Backups contain `/etc/shadow` and the Wi-Fi password.** Keep the downloaded file private.
 
 ## Files tab: how it reads
@@ -106,6 +105,7 @@ Restarting rpcd logs out open LuCI sessions.
 
 Run against the real router, in headless Chromium (desktop, and a phone in dark mode). There were no script errors, and nothing overflowed on the phone.
 
+- **Network tab with Wi-Fi merged in (2026-12-08),** in headless Chromium against the router: `#wifi` opens `#network` with Network highlighted; the cards Wi-Fi network, Radio, LAN and In use now load with real data; both Save buttons report "Nothing changed". The tab bar fits on a desktop and an iPhone 13 (on a phone the tabs are tighter and "Backup & firmware" reads "Backup"); on an iPhone SE it scrolls sideways within itself. No script errors, no page-wide sideways scroll.
 - **Alerts tab (2026-12-07),** in headless Chromium against the router:
   - **Status:** all the rules "ok", all three sources up; "Send test notification" was delivered (last send "OK 200"), and the status refreshed with it.
   - **Saving:** frost 2 °C and gusts 60 km/h saved as `frost_below 20` and `gust_above 167`, with nothing left uncommitted; alertd restarted with a new PID; the page reloaded showing 2 and 60. Clearing both deleted the options, and `/etc/config/alertd` ended identical to before.
@@ -145,7 +145,6 @@ Run against the real router, in headless Chromium (desktop, and a phone in dark 
 
 **Not run, because they would disrupt the LAN or the router:**
 - saving real Wi-Fi or network changes;
-- the Wi-Fi scan (it pauses this router's Wi-Fi briefly);
 - changing the password (it's also the SSH password);
 - restart, restore, flashing and factory reset.
 

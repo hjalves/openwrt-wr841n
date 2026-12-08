@@ -25,7 +25,7 @@ a{color:var(--accent)}
 nav{display:flex;gap:4px;margin:20px 0 18px;box-shadow:inset 0 -1px var(--border);overflow-x:auto;overflow-y:hidden;scrollbar-width:none}
 nav::-webkit-scrollbar{display:none}
 nav a{padding:8px 12px;text-decoration:none;color:var(--text2);border-bottom:2px solid transparent;white-space:nowrap}
-@media (max-width:600px){nav{gap:0}nav a{padding:8px 9px}.wide{display:none}}
+@media (max-width:600px){nav{gap:0}nav a{padding:8px 7px;font-size:14px}.wide{display:none}}
 nav a[aria-current]{color:var(--text);border-color:var(--accent);font-weight:500}
 main{padding-bottom:60px}
 .card{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:18px 20px;margin-bottom:14px}
@@ -99,7 +99,7 @@ dialog p{margin:0 0 10px}
     <div class="acts"><a href="/">Home</a><button class="link" id="logout" hidden>Log out</button></div>
   </div>
   <nav id="tabs" aria-label="Sections" hidden>
-    <a href="#status">Status</a><a href="#wifi">Wi-Fi</a><a href="#network">Network</a><a href="#system">System</a><a href="#alerts">Alerts</a><a href="#files">Files</a><a href="#maintenance">Backup<span class="wide"> &amp; firmware</span></a>
+    <a href="#status">Status</a><a href="#network">Network</a><a href="#system">System</a><a href="#alerts">Alerts</a><a href="#files">Files</a><a href="#maintenance">Backup<span class="wide"> &amp; firmware</span></a>
   </nav>
 </header>
 <main id="view"></main>
@@ -419,7 +419,7 @@ async function viewStatus(v) {
 }
 
 /* ---------- Wi-Fi ---------- */
-async function viewWifi(v) {
+async function wifiCards(v) {
   const w = (await call("uci", "get", {config: "wireless"})).values || {};
   const secs = Object.values(w).sort((a, b) => a[".index"] - b[".index"]);
   const radio = secs.find(s => s[".type"] == "wifi-device"), iface = radio && secs.find(s => s[".type"] == "wifi-iface" && s.device == radio[".name"]);
@@ -472,21 +472,6 @@ async function viewWifi(v) {
     set(I, "wds", wds.checked ? "1" : (iface.wds == null ? "" : "0"), iface.wds);
     try { await applyOps(ops, true); } catch (e) { bad(e.message); }
   });
-  const scanOut = el("div"), scan = el("button", {text: "Scan for nearby networks", disabled: !dev});
-  scan.onclick = () => busy(scan, async () => {
-    scan.textContent = "Scanning…";
-    try {
-      const r = (await call("iwinfo", "scan", {device: dev})).results || [];
-      r.sort((a, b) => b.signal - a.signal);
-      const per = {}; r.forEach(n => per[n.channel] = (per[n.channel] || 0) + 1);
-      scanOut.replaceChildren(
-        el("p", {class: "hint", text: "Networks per channel: " + Object.keys(per).sort((a, b) => a - b).map(c => `${c}: ${per[c]}`).join(" · ")}),
-        el("div", {class: "scroll"}, el("table", null, el("thead", null, el("tr", null, ["Network", "Channel", "Signal", "Security"].map((h, i) => el("th", {class: i && i < 3 ? "num" : null, text: h})))),
-          el("tbody", null, r.map(n => el("tr", null, el("td", null, n.ssid || el("span", {class: "muted", text: "(hidden)"})),
-            el("td", {class: "num", text: n.channel}), el("td", {class: "num", text: n.signal + " dBm"}),
-            el("td", {text: n.encryption && n.encryption.enabled ? (n.encryption.wpa && n.encryption.wpa.length ? "WPA" + n.encryption.wpa.join("/") : "WEP") : "Open"})))))));
-    } catch (e) { scanOut.replaceChildren(errBox(e)); }
-  });
   v.append(
     pair(card("Wi-Fi network",
         field("Wi-Fi", el("label", {class: "check"}, on, "On")),
@@ -501,12 +486,17 @@ async function viewWifi(v) {
         field("Transmit power", power),
         field("Country", country, "Sets the channels and power allowed."))),
     el("div", {style: "margin:0 0 22px"}, err, el("div", {class: "btns", style: "margin-top:0"}, save),
-      el("p", {class: "hint", text: `Saves both cards. You then have ${ROLLBACK_SECS} seconds to confirm. If you're connected through this Wi-Fi and change its name or password, reconnect to the new network first.`})),
-    card("Nearby networks", el("p", {class: "hint", text: "Scanning briefly pauses this access point's Wi-Fi for its clients."}), el("div", {class: "btns"}, scan), scanOut));
+      el("p", {class: "hint", text: `Saves both Wi-Fi cards. You then have ${ROLLBACK_SECS} seconds to confirm. If you're connected through this Wi-Fi and change its name or password, reconnect to the new network first.`})));
 }
 
-/* ---------- Network ---------- */
+/* ---------- Network: Wi-Fi (network and radio, one Save) and LAN (its own Save) ---------- */
 async function viewNetwork(v) {
+  const wifi = el("div"), lanBox = el("div");
+  await Promise.all([wifiCards(wifi), lanCards(lanBox)]);
+  v.append(wifi, lanBox);
+}
+
+async function lanCards(v) {
   const [net, dhcp, st, hasDnsmasq] = await Promise.all([call("uci", "get", {config: "network"}), call("uci", "get", {config: "dhcp"}).catch(() => ({})),
     call("network.interface.lan", "status").catch(() => null),
     call("file", "stat", {path: "/etc/init.d/dnsmasq"}).then(() => true, () => false)]);
@@ -552,8 +542,8 @@ async function viewNetwork(v) {
     field("Address", ip), field("Netmask", mask),
     field("Gateway", gw),
     field("DNS servers", dns, "Separated by spaces. Used by the device itself."),
-    el("div", {class: "row"}, el("span", {class: "lbl", text: "DHCP server"}),
-      el("div", {style: "padding-top:7px"}, !hasDnsmasq ? "Not installed: another router hands out addresses." : dl.ignore == "1" ? "Off: another router hands out addresses." : "On")),
+    hasDnsmasq ? el("div", {class: "row"}, el("span", {class: "lbl", text: "DHCP server"}),   // no row when dnsmasq isn't installed
+      el("div", {style: "padding-top:7px"}, dl.ignore == "1" ? "Off: another router hands out addresses." : "On")) : null,
     err, el("div", {class: "btns"}, save),
     el("p", {class: "hint", text: `After saving you have ${ROLLBACK_SECS} seconds to confirm, otherwise the previous settings come back.`})), live));
 }
@@ -1118,10 +1108,11 @@ async function viewAlerts(v) {
       err2, el("div", {class: "btns"}, save2)));
 }
 
-const VIEWS = {status: viewStatus, wifi: viewWifi, network: viewNetwork, system: viewSystem, alerts: viewAlerts, files: viewFiles, maintenance: viewMaintenance};
+const VIEWS = {status: viewStatus, network: viewNetwork, system: viewSystem, alerts: viewAlerts, files: viewFiles, maintenance: viewMaintenance};
 let routeSeq = 0;
 async function route() {
-  const tab = location.hash.slice(1).split("/")[0];    // "#files/etc/config": tab "files"
+  let tab = location.hash.slice(1).split("/")[0];    // "#files/etc/config": tab "files"
+  if (tab == "wifi") { history.replaceState(null, "", "#network"); tab = "network"; }   // Wi-Fi is part of Network now
   const name = VIEWS[tab] ? tab : "status", seq = ++routeSeq;
   timers.forEach(clearInterval); timers = [];
   document.querySelectorAll("#tabs a").forEach(a => a.toggleAttribute("aria-current", a.hash == "#" + name));
