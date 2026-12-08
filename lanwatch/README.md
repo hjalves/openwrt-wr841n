@@ -4,12 +4,12 @@ A small "Fing"-like service for the OpenWrt access point. It lists every device 
 
 | | |
 |---|---|
-| Daemon | `lanwatch`, 38 KiB stripped (38,532 bytes; the Huawei lease reader added about 6.6 KB of code, presence about 1.8 KB) |
+| Daemon | `lanwatch`, 44 KiB stripped (45,220 bytes; the Huawei lease reader added about 6.6 KB, presence about 1.8 KB, the Wi-Fi signal history about 6.7 KB) |
 | Links to | only libraries already on the router: `libubus`, `libubox`, `libiwinfo`, `libgcc_s`, uClibc |
 | Vendor table | `/usr/share/lanwatch/oui.bin`, 29 KB |
-| Page | `/www/devices.html`, about 19 KB, with the presence timeline |
+| Page | `/www/devices.html`, about 29 KB, with the presence timeline and the Wi-Fi signal chart |
 | Flash used | about 28 KiB in total on install |
-| RAM | about 840 KiB RSS, mostly shared libraries. The device table itself is at most 35 KB (256 × 140 bytes); presence takes 36 KB more (2,048 periods and 256 open ones, 16 bytes each): 860 KiB RSS with it |
+| RAM | about 840 KiB RSS, mostly shared libraries. The device table itself is at most 35 KB (256 × 140 bytes); presence takes 36 KB more (2,048 periods and 256 open ones, 16 bytes each), the Wi-Fi signal history up to 129 KB (8,192 buckets of 16 bytes and 32 open ones), touched only as it fills: 880 KiB RSS at the start |
 | Installed | 2026-11-15, enabled at boot (`/etc/init.d/lanwatch`) |
 
 ## How it finds devices
@@ -109,19 +109,30 @@ When each device was online, for the timeline on the Devices page:
 
 The page draws one row per device with a bar per period, for 24 hours or 7 days; hovering or focusing a bar shows its length and times.
 
+## Wi-Fi signal (since 2026-12-08)
+
+The signal of this access point's own Wi-Fi clients over time, to find weak spots and devices that struggle:
+- **Readings:** every minute lanwatch reads the client list from the radio (`iwinfo` assoclist: signal of the last frame, and the transmit rate). This used to happen once per sweep; seeing Wi-Fi clients every minute also makes their presence more exact.
+- **Buckets:** the readings go into a five-minute bucket per client: lowest, highest and average signal, and the average rate in Mbit/s. A finished bucket moves into one ring shared by all clients, **8,192 buckets**, oldest overwritten first: 7 days for 4 clients connected all the time, more in practice, since phones come and go. Nothing is recorded while the clock looks unset.
+- **Storage:** RAM only, written to and read from the `-P` presence file with the presence periods (file version 2; a version 1 file still loads, without signal history). So a restart or flash (with the file copied back) keeps it; a reboot loses it.
+- **`signal {mac?, since?, step?}`:** without `mac`, a summary per client since `since` (default: the last 24 hours): `buckets`, `avg`, `min`, and the latest bucket's time and average (`last`, `last_avg`). With `mac`, `points` as `[start, avg, min, max, rate]`, oldest first, grouped into `step`-second points (a multiple of 300, default 300). The newest 480 points at most (`"truncated": true` if more), about 33 KB, for the 2015 uhttpd: the page asks for 5-minute points for a day and 30-minute points for a week.
+
+The page shows one device at a time, picked from a list; it starts on the weakest of the clients connected now, and the "Wi-Fi −54 dBm" link in the device list opens that device. The line is the average and the band the lowest to highest reading, with dashed lines at −67 dBm (good above) and −80 dBm (weak below). A gap means the device wasn't connected. Pointing, or the arrow keys, show the time, the signal and the rate.
+
 ## ubus
 
 | Method | Returns |
 |---|---|
 | `devices` | `{"devices": [...]}`, as listed below |
-| `status` | interface, address, device / online / new counts, sweep interval and count, last sweep, frames seen, state file and last save |
+| `status` | interface, address, device / online / new counts, sweep interval and count, last sweep, frames seen, signal buckets, state file and last save |
 | `presence` | when each device was online (see Presence above); arguments `since` (Unix time) and `mac`, both optional |
+| `signal` | Wi-Fi signal history (see Wi-Fi signal above); arguments `mac`, `since` and `step`, all optional |
 
 Each device in `devices` has:
 - **Always:** `mac`, `private_mac`, `first_seen`, `last_seen`, `online`, `new`, `seen_via`.
 - **When known:** `ip`, `name` and `name_source`, `vendor`, `info` and `info_source`, `wifi_signal`.
 
-An rpcd ACL allows **anonymous** read of these three methods, like the traffic data, so anyone on the LAN can see the list (which any LAN scanner app could find anyway). Nothing can be changed through it.
+An rpcd ACL allows **anonymous** read of these four methods, like the traffic data, so anyone on the LAN can see the list (which any LAN scanner app could find anyway). Nothing can be changed through it.
 
 ```sh
 ubus call lanwatch devices
@@ -183,6 +194,7 @@ rm -r /usr/sbin/lanwatch /usr/share/lanwatch /etc/init.d/lanwatch /etc/config/la
 
 ## Verification performed (2026-11-15)
 
+- **Wi-Fi signal (2026-12-08),** on the router: 5 clients got a bucket at the first reading; `step` 299 and a malformed `mac` are refused (invalid argument); a restart wrote the version 2 file (636 bytes) and loaded the buckets back; a version 1 file from the previous build loaded its presence periods. 880 KiB RSS. The anonymous call answers after an rpcd restart. The page, with a day and a week of synthetic readings put into the `signal` replies (everything else real), on desktop and a phone in dark mode: the device list, the line and band, a gap for the hours away, the hover and arrow-key tooltips, the 7-day view, and the device-list link selecting its device; no script errors and no sideways scrolling.
 - **Presence (2026-12-07):** built natively and run on the VM's LAN interface with a 60-second sweep (a 3-minute gap): a device that answered at 22:10:09, then not until 22:14:09, got the period 22:10:09–22:10:09 closed and a new one opened, which grew to 22:17:09. Stopping wrote the file and starting read it back; a malformed `mac` is refused (invalid argument). On the router: 860 KiB RSS, the anonymous call answers once rpcd has been restarted (a reload didn't apply the new ACL), and the page, with a day and a week of sample periods injected into the reply, drew 9 rows and 44 bars on desktop and on a phone in dark mode, with tooltips and no sideways scrolling.
 
 - **Test bed:** two isolated network namespaces on the VM, with the daemon built with AddressSanitizer and UBSan, and a Python simulated LAN sending raw frames from 7 fake devices. All checks passed, three runs in a row:

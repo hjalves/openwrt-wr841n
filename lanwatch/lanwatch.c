@@ -127,7 +127,7 @@ static uint32_t now_s(void)
  * lanwatch stops and read back at start. */
 #define SPAN_MAX       2048
 #define PRES_MAGIC     0x4c575052u /* "LWPR" */
-#define PRES_VERSION   1u
+#define PRES_VERSION   2u  /* v2: Wi-Fi signal buckets after the presence data */
 #define MIN_VALID_TIME 1577836800u /* 2020: before that the clock isn't set */
 
 struct span { uint8_t mac[6], pad[2]; uint32_t start, end; };
@@ -190,6 +190,101 @@ static void presence_seen(const uint8_t *mac, uint32_t last_seen, uint32_t now)
 			span_close(mac, o->start, last_seen);
 		o->start = now;
 	}
+}
+
+/* ---- Wi-Fi signal history ----
+ * This access point's own Wi-Fi clients are read every WIFI_EVERY seconds. The readings go
+ * into a five-minute bucket per client (lowest, highest and average signal, average transmit
+ * rate); a finished bucket moves into a ring shared by all clients, oldest overwritten first.
+ * RAM only; saved and loaded with the presence file. */
+#define WIFI_EVERY     60
+#define SIG_STEP       300
+#define SIG_MAX        8192
+#define SIG_OPEN_MAX   32
+#define SIG_POINTS     480     /* per reply: about 33 KB */
+
+struct sigb { uint8_t mac[6]; int8_t avg, min, max; uint8_t rate, pad[2]; uint32_t start; };  /* 16 bytes */
+struct sigo { uint8_t mac[6]; int8_t min, max; uint32_t start; int16_t sum; uint16_t rate_sum; uint8_t n, pad[3]; };
+static struct sigb sigs[SIG_MAX];     /* finished buckets, a ring */
+static unsigned nsigs, sig_head;
+static struct sigo sigopen[SIG_OPEN_MAX];   /* the current bucket per client */
+static unsigned nsigopen;
+
+static int div_round(int sum, int n)   /* nearest, for either sign */
+{
+	return sum >= 0 ? (2 * sum + n) / (2 * n) : (2 * sum - n) / (2 * n);
+}
+
+static void sig_finish(const struct sigo *o, struct sigb *b)
+{
+	int r = div_round(o->rate_sum, o->n);
+
+	memcpy(b->mac, o->mac, 6);
+	b->avg = (int8_t)div_round(o->sum, o->n);
+	b->min = o->min;
+	b->max = o->max;
+	b->rate = (uint8_t)(r > 255 ? 255 : r);
+	b->pad[0] = b->pad[1] = 0;
+	b->start = o->start;
+}
+
+/* A new reading round at now: close the buckets of an earlier period. */
+static void sig_round(uint32_t now)
+{
+	uint32_t cur = now - now % SIG_STEP;
+	unsigned i;
+
+	for (i = 0; i < nsigopen; i++) {
+		if (sigopen[i].start == cur)
+			continue;
+		if (sigopen[i].n) {
+			sig_finish(&sigopen[i], &sigs[sig_head]);
+			sig_head = (sig_head + 1) % SIG_MAX;
+			if (nsigs < SIG_MAX)
+				nsigs++;
+		}
+		sigopen[i--] = sigopen[--nsigopen];
+	}
+}
+
+/* signal in dBm (< 0), rate in Mbit/s */
+static void sig_add(uint32_t now, const uint8_t *mac, int signal, unsigned rate)
+{
+	struct sigo *o = NULL;
+	unsigned i;
+
+	if (now < MIN_VALID_TIME || signal >= 0 || signal < -127)
+		return;
+	for (i = 0; i < nsigopen && !o; i++)
+		if (!memcmp(sigopen[i].mac, mac, 6))
+			o = &sigopen[i];
+	if (!o) {
+		if (nsigopen == SIG_OPEN_MAX)
+			return;
+		o = &sigopen[nsigopen++];
+		memset(o, 0, sizeof(*o));
+		memcpy(o->mac, mac, 6);
+		o->start = now - now % SIG_STEP;
+		o->min = o->max = (int8_t)signal;
+	}
+	if (o->n == 255)
+		return;
+	if (signal < o->min)
+		o->min = (int8_t)signal;
+	if (signal > o->max)
+		o->max = (int8_t)signal;
+	o->sum = (int16_t)(o->sum + signal);
+	o->rate_sum = (uint16_t)(o->rate_sum + (rate > 1000 ? 1000 : rate));
+	o->n++;
+}
+
+/* The k-th bucket, oldest first; the current (unfinished) ones come last. */
+static const struct sigb *sig_at(unsigned k, struct sigb *tmp)
+{
+	if (k < nsigs)
+		return &sigs[(sig_head + SIG_MAX - nsigs + k) % SIG_MAX];
+	sig_finish(&sigopen[k - nsigs], tmp);
+	return tmp;
 }
 
 /* ------------------------------------------------------------------ */
@@ -515,7 +610,7 @@ static void state_load(void)
 static void presence_save(void)
 {
 	char tmp[PATH_MAX];
-	uint32_t hdr[4] = { PRES_MAGIC, PRES_VERSION, nspans, nopen };
+	uint32_t hdr[4] = { PRES_MAGIC, PRES_VERSION, nspans, nopen }, shdr[2];
 	unsigned first = (span_head + SPAN_MAX - nspans) % SPAN_MAX, n1 = nspans;
 	bool ok;
 	FILE *f;
@@ -529,19 +624,28 @@ static void presence_save(void)
 	     fwrite(&spans[first], sizeof(spans[0]), n1, f) == n1 &&
 	     fwrite(spans, sizeof(spans[0]), nspans - n1, f) == nspans - n1 &&
 	     fwrite(opens, sizeof(opens[0]), nopen, f) == nopen;
+	first = (sig_head + SIG_MAX - nsigs) % SIG_MAX;
+	n1 = first + nsigs > SIG_MAX ? SIG_MAX - first : nsigs;
+	shdr[0] = nsigs;
+	shdr[1] = nsigopen;
+	ok = ok && fwrite(shdr, sizeof(shdr), 1, f) == 1 &&
+	     fwrite(&sigs[first], sizeof(sigs[0]), n1, f) == n1 &&
+	     fwrite(sigs, sizeof(sigs[0]), nsigs - n1, f) == nsigs - n1 &&
+	     fwrite(sigopen, sizeof(sigopen[0]), nsigopen, f) == nsigopen;
 	if (fclose(f) != 0 || !ok || rename(tmp, cfg_presence) != 0)
 		unlink(tmp);
 }
 
 static void presence_load(void)
 {
-	uint32_t hdr[4];
+	uint32_t hdr[4], shdr[2];
 	unsigned i;
+	bool all = false;
 	FILE *f;
 
 	if (!cfg_presence || !(f = fopen(cfg_presence, "rb")))
 		return;
-	if (fread(hdr, sizeof(hdr), 1, f) == 1 && hdr[0] == PRES_MAGIC && hdr[1] == PRES_VERSION &&
+	if (fread(hdr, sizeof(hdr), 1, f) == 1 && hdr[0] == PRES_MAGIC && (hdr[1] == 1 || hdr[1] == PRES_VERSION) &&
 	    hdr[2] <= SPAN_MAX && hdr[3] <= MAX_DEV) {
 		nspans = (unsigned)fread(spans, sizeof(spans[0]), hdr[2], f);
 		span_head = nspans % SPAN_MAX;
@@ -551,8 +655,19 @@ static void presence_load(void)
 			for (i = 0; i < hdr[3] && fread(&o, sizeof(o), 1, f) == 1; i++)
 				if (dev_find(o.mac) && !open_find(o.mac) && nopen < MAX_DEV)   /* only devices still known */
 					opens[nopen++] = o;
+			all = i == hdr[3];
 		}
 		syslog(LOG_INFO, "loaded %u presence periods and %u open ones from %s", nspans, nopen, cfg_presence);
+	}
+	if (all && hdr[1] == 2 && fread(shdr, sizeof(shdr), 1, f) == 1 && shdr[0] <= SIG_MAX && shdr[1] <= SIG_OPEN_MAX) {
+		nsigs = (unsigned)fread(sigs, sizeof(sigs[0]), shdr[0], f);
+		sig_head = nsigs % SIG_MAX;
+		if (nsigs == shdr[0])
+			nsigopen = (unsigned)fread(sigopen, sizeof(sigopen[0]), shdr[1], f);
+		for (i = 0; i < nsigopen; i++)
+			if (!sigopen[i].n)   /* damaged: drop it */
+				sigopen[i--] = sigopen[--nsigopen];
+		syslog(LOG_INFO, "loaded %u Wi-Fi signal buckets", nsigs + nsigopen);
 	}
 	fclose(f);
 }
@@ -1757,7 +1872,7 @@ static void send_ssdp_search(void)
 	sendto(udpfd, q, sizeof(q) - 1, 0, (struct sockaddr *)&to, sizeof(to));
 }
 
-static struct uloop_timeout sweep_timer, step_timer;
+static struct uloop_timeout sweep_timer, step_timer, wifi_timer;
 static uint32_t sweep_next, sweep_end;   /* host order */
 
 static void wifi_update(void)
@@ -1768,11 +1883,13 @@ static void wifi_update(void)
 	const struct iwinfo_ops *iw;
 	char buf[IWINFO_BUFSIZE];
 	int len = 0, i;
+	uint32_t now = now_s();
 
 	if (!cfg_wifi || !*cfg_wifi || !(iw = iwinfo_backend(cfg_wifi)))
 		return;
 	for (i = 0; i < (int)ndev; i++)
 		devs[i].signal = 0;
+	sig_round(now);
 	if (iw->assoclist(cfg_wifi, buf, &len) == 0)
 		for (i = 0; i + (int)sizeof(struct iwinfo_assoclist_entry) <= len;
 		     i += (int)sizeof(struct iwinfo_assoclist_entry)) {
@@ -1783,9 +1900,16 @@ static void wifi_update(void)
 				continue;
 			d = dev_seen(e->mac, V_WIFI);
 			d->signal = e->signal ? e->signal : -1;
+			sig_add(now, e->mac, e->signal, e->tx_rate.rate / 1000);   /* rate: kbit/s */
 		}
 	iwinfo_finish();
 #endif
+}
+
+static void wifi_cb(struct uloop_timeout *t)
+{
+	uloop_timeout_set(t, WIFI_EVERY * 1000);
+	wifi_update();
 }
 
 static void step_cb(struct uloop_timeout *t)
@@ -1905,7 +2029,6 @@ static void sweep_cb(struct uloop_timeout *t)
 	if ((int)if_nametoindex(cfg_if) != ifindex)
 		raw_open();
 	self_update();
-	wifi_update();
 	gateway_update();
 	net = ntohl(my_ip & my_mask);
 	bcast = ntohl((my_ip & my_mask) | ~my_mask);
@@ -2008,6 +2131,7 @@ static int m_status(struct ubus_context *ctx, struct ubus_object *obj,
 	blobmsg_add_u32(&b, "sweeps", sweeps);
 	blobmsg_add_u32(&b, "last_sweep", sweep_last);
 	blobmsg_add_u32(&b, "frames_seen", frames_seen);
+	blobmsg_add_u32(&b, "signal_buckets", nsigs + nsigopen);
 	blobmsg_add_u32(&b, "now", now);
 	if (cfg_state) {
 		blobmsg_add_string(&b, "state_file", cfg_state);
@@ -2115,10 +2239,152 @@ static int m_presence(struct ubus_context *ctx, struct ubus_object *obj,
 	return ubus_send_reply(ctx, req, b.head);
 }
 
+/* signal {mac?, since?, step?}: Wi-Fi signal history. With mac: points [start, avg, min, max,
+ * rate] (dBm, Mbit/s) in step-second groups (a multiple of 300; default 300), oldest first, at
+ * most SIG_POINTS (the newest; "truncated" if more). Without mac: a summary per client. */
+enum { S_MAC, S_SINCE, S_STEP, __S_MAX };
+static const struct blobmsg_policy signal_policy[__S_MAX] = {
+	[S_MAC] = { .name = "mac", .type = BLOBMSG_TYPE_STRING },
+	[S_SINCE] = { .name = "since", .type = BLOBMSG_TYPE_INT32 },
+	[S_STEP] = { .name = "step", .type = BLOBMSG_TYPE_INT32 },
+};
+
+/* Group mac's buckets from since on into step-second points; add those after the first skip
+ * to b if add is set. Returns the number of points. */
+static unsigned sig_points(const uint8_t *mac, uint32_t since, uint32_t step, unsigned skip, bool add)
+{
+	unsigned k, total = nsigs + nsigopen, count = 0;
+	uint32_t gstart = 0;
+	int sum = 0, rsum = 0, n = 0, mn = 0, mx = 0;
+	struct sigb tmp;
+
+	for (k = 0; k <= total; k++) {
+		const struct sigb *s = k < total ? sig_at(k, &tmp) : NULL;
+		uint32_t g;
+
+		if (s && (memcmp(s->mac, mac, 6) || s->start + SIG_STEP <= since))
+			continue;
+		g = s ? s->start - s->start % step : 0;
+		if (n && (!s || g != gstart)) {
+			if (count++ >= skip && add) {
+				void *pt = blobmsg_open_array(&b, NULL);
+
+				blobmsg_add_u32(&b, NULL, gstart);
+				blobmsg_add_u32(&b, NULL, (uint32_t)div_round(sum, n));
+				blobmsg_add_u32(&b, NULL, (uint32_t)mn);
+				blobmsg_add_u32(&b, NULL, (uint32_t)mx);
+				blobmsg_add_u32(&b, NULL, (uint32_t)div_round(rsum, n));
+				blobmsg_close_array(&b, pt);
+			}
+			n = 0;
+		}
+		if (!s)
+			break;
+		if (!n) {
+			gstart = g;
+			sum = rsum = 0;
+			mn = s->min;
+			mx = s->max;
+		}
+		sum += s->avg;
+		rsum += s->rate;
+		n++;
+		if (s->min < mn)
+			mn = s->min;
+		if (s->max > mx)
+			mx = s->max;
+	}
+	return count;
+}
+
+static int m_signal(struct ubus_context *ctx, struct ubus_object *obj,
+                    struct ubus_request_data *req, const char *method, struct blob_attr *msg)
+{
+	struct blob_attr *tb[__S_MAX];
+	uint32_t now = now_s(), since = now - 86400, step = SIG_STEP;
+	uint8_t want[6];
+	char mac[18];
+	unsigned k;
+
+	(void)obj; (void)method;
+	blobmsg_parse(signal_policy, __S_MAX, tb, blob_data(msg), blob_len(msg));
+	if (tb[S_SINCE])
+		since = blobmsg_get_u32(tb[S_SINCE]);
+	if (tb[S_STEP]) {
+		step = blobmsg_get_u32(tb[S_STEP]);
+		if (step < SIG_STEP || step > 86400 || step % SIG_STEP)
+			return UBUS_STATUS_INVALID_ARGUMENT;
+	}
+	if (tb[S_MAC] && !parse_mac(blobmsg_get_string(tb[S_MAC]), want))
+		return UBUS_STATUS_INVALID_ARGUMENT;
+	blob_buf_init(&b, 0);
+	blobmsg_add_u32(&b, "now", now);
+	blobmsg_add_u32(&b, "since", since);
+	blobmsg_add_u32(&b, "step", step);
+	if (tb[S_MAC]) {
+		unsigned n = sig_points(want, since, step, 0, false), skip = n > SIG_POINTS ? n - SIG_POINTS : 0;
+		void *arr = blobmsg_open_array(&b, "points");
+
+		sig_points(want, since, step, skip, true);
+		blobmsg_close_array(&b, arr);
+		if (skip)
+			blobmsg_add_u8(&b, "truncated", true);
+	} else {
+		static struct { uint8_t mac[6]; int8_t min, last_avg; int sum; unsigned n; uint32_t last; } sum[64];
+		unsigned ns = 0, i;
+		struct sigb tmp;
+		void *tbl;
+
+		for (k = 0; k < nsigs + nsigopen; k++) {
+			const struct sigb *s = sig_at(k, &tmp);
+
+			if (s->start + SIG_STEP <= since)
+				continue;
+			for (i = 0; i < ns && memcmp(sum[i].mac, s->mac, 6); i++)
+				;
+			if (i == ns) {
+				if (ns == ARRAY_SIZE(sum))
+					continue;
+				memcpy(sum[ns].mac, s->mac, 6);
+				sum[ns].min = s->min;
+				sum[ns].sum = 0;
+				sum[ns].n = 0;
+				sum[ns].last = 0;
+				ns++;
+			}
+			sum[i].sum += s->avg;
+			sum[i].n++;
+			if (s->min < sum[i].min)
+				sum[i].min = s->min;
+			if (s->start >= sum[i].last) {
+				sum[i].last = s->start;
+				sum[i].last_avg = s->avg;
+			}
+		}
+		tbl = blobmsg_open_table(&b, "devices");
+		for (i = 0; i < ns; i++) {
+			void *t;
+
+			snprintf(mac, sizeof(mac), "%02x:%02x:%02x:%02x:%02x:%02x", sum[i].mac[0], sum[i].mac[1],
+			         sum[i].mac[2], sum[i].mac[3], sum[i].mac[4], sum[i].mac[5]);
+			t = blobmsg_open_table(&b, mac);
+			blobmsg_add_u32(&b, "buckets", sum[i].n);
+			blobmsg_add_u32(&b, "avg", (uint32_t)div_round(sum[i].sum, (int)sum[i].n));
+			blobmsg_add_u32(&b, "min", (uint32_t)(int32_t)sum[i].min);
+			blobmsg_add_u32(&b, "last", sum[i].last);
+			blobmsg_add_u32(&b, "last_avg", (uint32_t)(int32_t)sum[i].last_avg);
+			blobmsg_close_table(&b, t);
+		}
+		blobmsg_close_table(&b, tbl);
+	}
+	return ubus_send_reply(ctx, req, b.head);
+}
+
 static const struct ubus_method methods[] = {
 	UBUS_METHOD_NOARG("devices", m_devices),
 	UBUS_METHOD_NOARG("status", m_status),
 	UBUS_METHOD("presence", m_presence, presence_policy),
+	UBUS_METHOD("signal", m_signal, signal_policy),
 };
 static struct ubus_object_type obj_type = UBUS_OBJECT_TYPE("lanwatch", methods);
 static struct ubus_object ubus_obj = {
@@ -2145,7 +2411,8 @@ static void usage(const char *prog)
 		"  -i device    LAN bridge to watch (default br-lan)\n"
 		"  -w device    Wi-Fi interface for signal of our own clients (default wlan0, '' = none)\n"
 		"  -f file      keep the device list in file (written on new devices, daily, on stop)\n"
-		"  -P file      keep presence periods in file across restarts (written on stop; use /tmp)\n"
+		"  -P file      keep presence and Wi-Fi signal history in file across restarts\n"
+		"               (written on stop; use /tmp)\n"
 		"  -o file      vendor table (default /usr/share/lanwatch/oui.bin)\n"
 		"  -t seconds   ARP sweep interval (default 300, minimum 60)\n"
 		"  -x days      forget devices not seen for this long (default 30, 0 = never)\n"
@@ -2244,6 +2511,8 @@ int main(int argc, char **argv)
 	sweep_timer.cb = sweep_cb;
 	step_timer.cb = step_cb;
 	uloop_timeout_set(&sweep_timer, 2000);
+	wifi_timer.cb = wifi_cb;
+	uloop_timeout_set(&wifi_timer, 1000);
 	if (cfg_hw_host && cfg_hw_pass) {
 		hw.fd.cb = hw_fd_cb;
 		hw.timeout.cb = hw_timeout_cb;
