@@ -222,3 +222,19 @@ The same image as the second flash, plus the [patched ubusd](../ubusd/README.md)
 - **alertd** lost its three sources when the daemons were restarted for the history, and found them again at its next poll (22:29:41): the stale-ID fix, on the real router.
 - **Pages,** in headless Chromium with no script errors: all six pages and seven admin tabs.
 - **Watched devices:** after lanwatch's sweeps, alertd took its baseline: the TV offline, the ESP board online.
+
+## Sixth flash (2026-12-08, 06:01): Wi-Fi signal history, custom names and the merged Network tab in ROM
+
+**Before:**
+- **Build:** from `main` at `c50e736`, 2,949,124 bytes (sha256 `fa32b708…`), the same size as the fifth image, so the writable area stays **1024 KB**. The squashfs ends 55,170 bytes before the end of its last 64 KB block: that much can still be added before the writable area shrinks again. The four files the router ran from its writable area (lanwatch, its ACL, `devices.html`, `admin.html`) had the same MD5 as the image's.
+- **Backups** in `firmware/backup/2026-12-08-sixth/`: settings (44 files, with `devices.dat` and its custom names), the whole writable area, and `ram/` with the five `/tmp` files. The presence file now also holds the Wi-Fi signal history, so the recipe didn't change.
+- `sysupgrade -T` passed; huawei-trafficd, weatherd and lanwatch stopped; flash started detached.
+
+**The flash:** offline from 35 s to 69 s. The five `/tmp` files were put back (MD5 checked) before the three daemons were started again: 4,320 fine samples each, lanwatch's presence periods and its 24 Wi-Fi signal buckets. `identities` set back to 700.
+
+**Checked afterwards:**
+- **Writable area:** **772 KB free** (was 672 before the flash), no program or page copies in it.
+- **ROM:** MD5s of lanwatch, its ACL, `devices.html`, `admin.html`, alertd, huawei-trafficd and ubusd match the repo; 46 packages; all services running; internet working.
+- **lanwatch:** the custom name set on the owner's Switch survived; anonymous `presence` and `signal` answer, anonymous `rename` gets "Access denied".
+- **alertd** lost its sources when the daemons were restarted and found them again at its next poll, 60 s later.
+- **Pages,** in headless Chromium with no script errors: all six pages and six admin tabs.
