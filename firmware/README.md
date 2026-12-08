@@ -204,3 +204,21 @@ The same image as the second flash, plus the [patched ubusd](../ubusd/README.md)
 - **Pages,** in headless Chromium with no script errors: landing page, traffic, devices, weather, remote, gemini, and all seven admin tabs.
 
 **Found:** alertd lost huawei-trafficd and weatherd after they were restarted (a stale ubus object ID, see [alertd](../alertd/README.md)). Fixed the same evening; the fixed binary runs from the writable area until the next image.
+
+## Fifth flash (2026-12-07, 22:26): presence, watched devices and the alertd fix in ROM
+
+**Before:**
+- **Build:** from `main` at `0efd01e`, 2,949,124 bytes (sha256 `49c7239e…`). The seven files the router ran from its writable area (alertd and its init script; lanwatch, its init script and ACL; `admin.html`; `devices.html`) had the same MD5 as the image's.
+- **One block larger:** the image contents were 12,270 bytes over 44 flash blocks, so the writable area became **1024 KB** (was 1088). Stripping the pages' indentation would have saved about 1 KB (xz already compresses it), and dropping opkg wasn't worth it; the owner chose to accept the smaller area.
+- **Backups** in `firmware/backup/2026-12-07-fifth/`: settings (44 files), the whole writable area, and `ram/` with the four history files plus **lanwatch's presence file** (`/tmp/lanwatch-presence.dat`, written when lanwatch stops), which is now part of the recipe.
+- `sysupgrade -T` passed; huawei-trafficd, weatherd and lanwatch stopped; flash started detached.
+
+**The flash:** offline from 40 s to 72 s. The five `/tmp` files were put back (MD5 checked) before the three daemons were started again: 4,320 fine samples each, and lanwatch's 10 open presence periods. `identities` set back to 700.
+
+**Checked afterwards:**
+- **Writable area:** 1024 KB, **772 KB free**, no program or page copies in it.
+- **ROM:** MD5s of alertd, lanwatch, both init scripts, lanwatch's ACL, `admin.html`, `devices.html`, rtty, huawei-trafficd and ubusd match the repo; 46 packages; all services running; bridge and internet working.
+- **New ACL without an rpcd restart:** `presence` answers anonymously, since rpcd read the ACL at boot.
+- **alertd** lost its three sources when the daemons were restarted for the history, and found them again at its next poll (22:29:41): the stale-ID fix, on the real router.
+- **Pages,** in headless Chromium with no script errors: all six pages and seven admin tabs.
+- **Watched devices:** after lanwatch's sweeps, alertd took its baseline: the TV offline, the ESP board online.
