@@ -839,11 +839,13 @@ function renderSpeed(samples) {
   const n = samples ? samples.length : 0, a = n > 1 ? samples[n - 2] : null, b = n ? samples[n - 1] : null;
   const dt = a && b ? b.time - a.time : 0;
   if (!dt || dt > 180) {
+    document.title = "LTE connection";
     v.textContent = "–";
     setText("tSpdSub", n ? "waiting for two recent samples" : "no recent samples");
     return;
   }
   v.textContent = rate(delta(a, b, "download") / dt) + " ↓";
+  document.title = `↓ ${rate(delta(a, b, "download") / dt)} · ↑ ${rate(delta(a, b, "upload") / dt)}`;   // the tab shows the current speed
   setText("tSpdSub", `${rate(delta(a, b, "upload") / dt)} ↑ · last ${dt >= 90 ? Math.round(dt / 60) + " min" : "minute"}`);
 }
 
